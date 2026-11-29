@@ -72,19 +72,6 @@ const CHAT_MAX_RETURN = 1000;
 const CHAT_REACTIONS = ['like', 'love', 'haha', 'wow', 'sad', 'fire'];
 const CHAT_POLL_MAX_OPTIONS = 6;
 
-// ====== NETFLIX CONFIG ======
-const NETFLIX_BASE = 'https://nftools.aroshi.my.id';
-const NETFLIX_COUNTRY = {
-  US:'UNITED STATES',GB:'UNITED KINGDOM',DE:'GERMANY',FR:'FRANCE',JP:'JAPAN',
-  KR:'SOUTH KOREA',IN:'INDIA',BR:'BRAZIL',CA:'CANADA',AU:'AUSTRALIA',
-  IT:'ITALY',ES:'SPAIN',MX:'MEXICO',PH:'PHILIPPINES',ID:'INDONESIA',
-  MY:'MALAYSIA',TH:'THAILAND',SG:'SINGAPORE',TR:'TURKEY',PL:'POLAND',
-  NL:'NETHERLANDS',SE:'SWEDEN',NO:'NORWAY',DK:'DENMARK',FI:'FINLAND',
-  PT:'PORTUGAL',AR:'ARGENTINA',CL:'CHILE',CO:'COLOMBIA',PK:'PAKISTAN',
-  BD:'BANGLADESH',NG:'NIGERIA',EG:'EGYPT',ZA:'SOUTH AFRICA',VN:'VIETNAM',
-  RU:'RUSSIA',UA:'UKRAINE',
-};
-
 const go = Go.create({
   baseURL: config.base,
   browser: true,
@@ -484,13 +471,6 @@ async function sweepPendingQrTransactions() {
   } catch (e) {}
 })();
 setInterval(sweepPendingQrTransactions, 15000);
-
-// ====== NETFLIX RESULTS HELPERS ======
-async function getNetflixResultsFromDb() {
-  const snapshot = await get(child(ref(db), `netflixResults`));
-  return snapshot.exists() ? snapshot.val() : {};
-}
-async function saveNetflixResultToDb(id, data) { await set(ref(db, `netflixResults/${id}`), data); }
 
 // ====== ORDER HELPERS ======
 async function getOrdersFromDb() {
@@ -1176,102 +1156,230 @@ const am = {
   }
 };
 
-// ====== NETFLIX ======
-function TestProxy(proxy) {
-  return new Promise((resolve) => {
-    const [proxyHost, proxyPort] = proxy.split(':');
-    const opts = { host: proxyHost, port: parseInt(proxyPort), method: 'CONNECT', path: `${proxyHost}:443`, timeout: 4000 };
-    const req = http.request(opts);
-    req.on('connect', (res, socket) => {
-      if (res.statusCode === 200) {
-        const tlsSocket = tls.connect({ socket, servername: proxyHost, rejectUnauthorized: false });
-        tlsSocket.on('secureConnect', () => { tlsSocket.destroy(); resolve(proxy); });
-        tlsSocket.on('error', () => resolve(null));
-        setTimeout(() => { tlsSocket.destroy(); resolve(null); }, 3000);
-      } else resolve(null);
+// ==========================================
+// API KEY (HD Foto & Temp Mail)
+// ==========================================
+// - Satu key aktif per akun. Membuat key baru otomatis mematikan key lama.
+// - Database hanya menyimpan hash key: apiKeys/{hash} = { username, statistik }
+// - Kuota API = kuota akun (sama dengan fitur web). Gagal = kuota dikembalikan.
+const API_CREATOR = 'Banggus';
+const API_KEY_PREFIX = 'bgs_';
+const apiUserQueues = new Map();
+
+// Antrean per user supaya request bersamaan tidak bisa menembus kuota
+function apiWithLock(username, task) {
+  const prev = apiUserQueues.get(username) || Promise.resolve();
+  const next = prev.then(task, task);
+  const tail = next.catch(() => {});
+  apiUserQueues.set(username, tail);
+  tail.then(() => { if (apiUserQueues.get(username) === tail) apiUserQueues.delete(username); });
+  return next;
+}
+
+async function apiGetKeyRecord(hash) {
+  const snap = await get(child(ref(db), 'apiKeys/' + hash));
+  return snap.exists() ? snap.val() : null;
+}
+async function apiSaveKeyRecord(hash, data) { await set(ref(db, 'apiKeys/' + hash), data); }
+
+function apiQuotaInfo(userObj) {
+  const unlimited = !!(userObj.isAdmin || (userObj.vipUntil && userObj.vipUntil > Date.now()));
+  const used = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+  const total = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
+  return { unlimited, used, total, remaining: unlimited ? null : Math.max(0, total - used) };
+}
+
+async function apiLoadUser(username) {
+  await checkAndExpireBonusQuota(username);
+  const userObj = await getUserFromDb(username);
+  if (!userObj) return null;
+  const now = Date.now();
+  if (!userObj.lastResetTime || now - userObj.lastResetTime >= 24 * 60 * 60 * 1000) {
+    userObj.activatedEmails = [];
+    userObj.lastResetTime = now;
+    await saveUserToDb(username, userObj);
+  }
+  return userObj;
+}
+
+async function apiCreateKey(username) {
+  return apiWithLock(username, async () => {
+    const userObj = await getUserFromDb(username);
+    const oldHash = userObj.apiKeyHash;
+    const old = oldHash ? await apiGetKeyRecord(oldHash) : null;
+    const key = API_KEY_PREFIX + crypto.randomBytes(24).toString('hex');
+    const hash = hashSessionToken(key);
+    await apiSaveKeyRecord(hash, {
+      username, preview: key.slice(0, 8) + '...' + key.slice(-4), createdAt: Date.now(),
+      // statistik tetap dilanjutkan saat key diganti
+      totalRequests: (old && old.totalRequests) || 0,
+      successRequests: (old && old.successRequests) || 0,
+      failedRequests: (old && old.failedRequests) || 0,
+      lastRequestAt: (old && old.lastRequestAt) || 0,
+      logs: (old && old.logs) || []
     });
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
-    req.end();
+    userObj.apiKeyHash = hash;
+    await saveUserToDb(username, userObj);
+    if (oldHash) await remove(ref(db, 'apiKeys/' + oldHash));
+    return key;
   });
 }
 
-async function getHttpProxies() {
-  const url = 'https://api.kyzznekoo.my.id/assets/proxy.json';
-  try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!r.ok) throw new Error(`Status ${r.status}`);
-    const data = await r.json();
-    return data.data.filter(p => p.protocol === 'http').map(p => `${p.ip}:${p.port}`).filter(p => /^\d+\.\d+\.\d+\.\d+:\d+$/.test(p));
-  } catch (e) {
-    console.error('Failed proxies:', e.message);
-    return [];
-  }
+async function apiRevokeKey(username) {
+  return apiWithLock(username, async () => {
+    const userObj = await getUserFromDb(username);
+    if (!userObj || !userObj.apiKeyHash) return;
+    await remove(ref(db, 'apiKeys/' + userObj.apiKeyHash));
+    delete userObj.apiKeyHash;
+    await saveUserToDb(username, userObj);
+  });
 }
 
-async function findWorkingProxies(proxyList, count) {
-  const shuffled = [...proxyList].sort(() => Math.random() - 0.5);
-  const batchSize = Math.min(shuffled.length, 500);
-  const batch = shuffled.slice(0, batchSize);
-  const results = await Promise.allSettled(batch.map(p => TestProxy(p)));
-  return results.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
+async function apiStatusFor(username) {
+  const userObj = await apiLoadUser(username);
+  const record = userObj.apiKeyHash ? await apiGetKeyRecord(userObj.apiKeyHash) : null;
+  return {
+    success: true,
+    hasKey: !!record,
+    key: record ? {
+      preview: record.preview, createdAt: record.createdAt,
+      totalRequests: record.totalRequests || 0, successRequests: record.successRequests || 0,
+      failedRequests: record.failedRequests || 0, lastRequestAt: record.lastRequestAt || 0,
+      logs: record.logs || []
+    } : null,
+    quota: apiQuotaInfo(userObj)
+  };
 }
 
-async function generateNetflixToken(plan, proxy) {
-  try {
-    const sessionRes = await fetch(`${NETFLIX_BASE}/api/session`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
-    if (!sessionRes.ok) throw new Error('Failed to create session');
-    const sessionData = await sessionRes.json();
-    if (!sessionData.success) throw new Error(sessionData.error || 'Session failed');
-    const tokenRes = await fetch(`${NETFLIX_BASE}/api/random`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-NFToken-Session': sessionData.token },
-      body: JSON.stringify({ plan })
-    });
-    const tokenData = await tokenRes.json();
-    if (tokenData.success && tokenData.url) {
-      return { success: true, plan: tokenData.plan || plan, quality: tokenData.quality || 'HD', country: tokenData.country || 'US', url: tokenData.url, expires: tokenData.expires || null, pool: tokenData.pool || null };
+function apiExtractKey(req, parsedUrl) {
+  return String(req.headers['x-apikey'] || parsedUrl.searchParams.get('apikey') || '').trim();
+}
+
+// Layanan publik: cost = kuota yang dipakai per request berhasil
+const API_SERVICES = {
+  '/api/unsclape/image': {
+    cost: 1, name: 'HD Foto',
+    run: async (ctx) => {
+      const imageUrl = ctx.params.get('send') || '';
+      if (!/^https?:\/\/\S+$/i.test(imageUrl)) throw apiError(400, 'Parameter send wajib berisi URL gambar (http/https).');
+      const result = await upscaleImage(imageUrl, { resolusi: UPSCALE_RESOLUSI });
+      return { contentType: result.contentType, image: 'data:' + result.contentType + ';base64,' + result.buffer.toString('base64') };
     }
-    if (tokenData.powChallenge) {
-      const enc = new TextEncoder();
-      let proof = null;
-      for (let n = 0; n < 2000000; n++) {
-        const h = await crypto.subtle.digest('SHA-256', enc.encode(tokenData.powChallenge + n));
-        const hex = Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join('');
-        if (hex.startsWith('0000')) { proof = tokenData.powChallenge + ':' + n; break; }
-      }
-      if (proof) {
-        const retryRes = await fetch(`${NETFLIX_BASE}/api/random`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-NFToken-Session': sessionData.token, 'X-PoW-Proof': proof },
-          body: JSON.stringify({ plan })
-        });
-        const retryData = await retryRes.json();
-        if (retryData.success && retryData.url) {
-          return { success: true, plan: retryData.plan || plan, quality: retryData.quality || 'HD', country: retryData.country || 'US', url: retryData.url, expires: retryData.expires || null, pool: retryData.pool || null };
-        }
-      }
+  },
+  '/api/tempmail/sendmail': {
+    cost: 1, name: 'Temp Mail (buat email)',
+    run: async (ctx) => {
+      const now = Date.now();
+      const created = await tempMailCreateAddress();
+      const emailId = 'tm_' + now + '_' + crypto.randomBytes(4).toString('hex');
+      const entry = { id: emailId, address: created.address, orderId: generateOrderId('TMAIL'), createdAt: now, expiresAt: now + TEMPMAIL_EXPIRE_MIN * 60 * 1000, messages: [], messageCount: 0, lastChecked: 0 };
+      await tempMailSaveEntry(ctx.username, entry);
+      await tempMailSetCurrent(ctx.username, { id: emailId, address: created.address, cookie: created.session.cookie || '', visitorId: created.session.visitorId, createdAt: now, expiresAt: entry.expiresAt });
+      tempMailTrimHistory(ctx.username);
+      return { email: entry.address, createdAt: entry.createdAt, expiresAt: entry.expiresAt };
     }
-    return { success: false, error: tokenData.error || 'Unknown error' };
-  } catch (e) {
-    return { success: false, error: e.message };
+  },
+  '/api/tempmail/sendinbox': {
+    cost: 0, name: 'Temp Mail (cek inbox)',
+    run: async (ctx) => {
+      const address = String(ctx.params.get('inbox') || '').trim().toLowerCase();
+      if (!address) throw apiError(400, 'Parameter inbox wajib berisi alamat email.');
+      // Hanya email milik akun pemegang API key yang bisa dibaca
+      const entry = (await tempMailListHistory(ctx.username)).find(e => String(e.address).toLowerCase() === address);
+      if (!entry) throw apiError(404, 'Email tidak ditemukan di akun Anda.');
+      const current = await tempMailGetCurrent(ctx.username);
+      const lastTry = tempMailLastRefresh.get(ctx.username) || 0;
+      if (current && current.id === entry.id && Date.now() <= (entry.expiresAt || 0) && Date.now() - lastTry >= TEMPMAIL_REFRESH_COOLDOWN_MS) {
+        tempMailLastRefresh.set(ctx.username, Date.now());
+        const session = { cookie: current.cookie || '', visitorId: current.visitorId };
+        entry.messages = tempMailMerge(entry.messages, await tempMailFetchInbox(session));
+        entry.messageCount = entry.messages.length;
+        entry.lastChecked = Date.now();
+        await tempMailSaveEntry(ctx.username, entry);
+        current.cookie = session.cookie || '';
+        await tempMailSetCurrent(ctx.username, current);
+      }
+      return { email: entry.address, messageCount: (entry.messages || []).length, messages: entry.messages || [] };
+    }
   }
+};
+
+function apiError(status, message) { const e = new Error(message); e.status = status; return e; }
+
+function apiReply(res, code, body, quota, totalRequests) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (quota) {
+    res.setHeader('X-Quota-Used', String(quota.used));
+    res.setHeader('X-Quota-Limit', quota.unlimited ? 'unlimited' : String(quota.total));
+    res.setHeader('X-Quota-Remaining', quota.unlimited ? 'unlimited' : String(quota.remaining));
+  }
+  if (totalRequests !== undefined) res.setHeader('X-Request-Count', String(totalRequests));
+  jsonResponse(res, code, Object.assign({ creator: API_CREATOR }, body));
+}
+
+async function handleApiRequest(req, res, parsedUrl, serverStatus) {
+  const service = API_SERVICES[parsedUrl.pathname];
+  const key = apiExtractKey(req, parsedUrl);
+  if (!key) return apiReply(res, 401, { status: false, message: 'API key wajib. Kirim lewat header X-apikey.' });
+  const invalid = () => apiReply(res, 401, { status: false, message: 'API key tidak valid.' });
+  if (!/^bgs_[a-f0-9]{48}$/.test(key)) return invalid();
+  const hash = hashSessionToken(key);
+  const first = await apiGetKeyRecord(hash);
+  if (!first) return invalid();
+  const username = first.username;
+
+  return apiWithLock(username, async () => {
+    const record = await apiGetKeyRecord(hash);
+    const userObj = record ? await apiLoadUser(username) : null;
+    if (!userObj || userObj.apiKeyHash !== hash) return invalid();
+
+    let code = 200, body, quotaEntry = null;
+    try {
+      if (serverStatus !== 'online' && !userObj.isAdmin) throw apiError(503, 'Server offline.');
+      const q = apiQuotaInfo(userObj);
+      if (service.cost > 0 && !q.unlimited) {
+        if (q.used >= q.total) throw apiError(429, 'Kuota habis!');
+        const now = Date.now();
+        quotaEntry = 'api_' + now + '_' + crypto.randomBytes(3).toString('hex');
+        if (!userObj.activatedEmails) userObj.activatedEmails = [];
+        userObj.activatedEmails.push(quotaEntry);
+        if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
+        await saveUserToDb(username, userObj);
+      }
+      body = { status: true, data: await service.run({ username, params: parsedUrl.searchParams }) };
+    } catch (e) {
+      if (quotaEntry) await refillQuotaIfNeeded(username, quotaEntry);
+      code = e.status || 502;
+      if (!e.status) console.error('[API] ' + parsedUrl.pathname + ':', e.message);
+      body = { status: false, message: e.status ? e.message : 'Layanan gagal diproses. Kuota tidak terpakai.' };
+    }
+
+    record.totalRequests = (record.totalRequests || 0) + 1;
+    if (code === 200) record.successRequests = (record.successRequests || 0) + 1;
+    else record.failedRequests = (record.failedRequests || 0) + 1;
+    record.lastRequestAt = Date.now();
+    record.logs = [{ at: record.lastRequestAt, service: service.name, code }].concat(record.logs || []).slice(0, 20);
+    await apiSaveKeyRecord(hash, record);
+
+    const latest = (await getUserFromDb(username)) || userObj;
+    apiReply(res, code, body, apiQuotaInfo(latest), record.totalRequests);
+  });
 }
 
 // ==========================================
 // ENDPOINT TIAP FITUR (halaman + daftar API per fitur)
 // ==========================================
-// Setiap fitur punya alamat halaman sendiri (contoh: /netflix, /chat-global) yang langsung membuka fitur tersebut.
+// Setiap fitur punya alamat halaman sendiri (contoh: /hd-foto, /chat-global) yang langsung membuka fitur tersebut.
 // Daftar lengkap fitur beserta endpoint API-nya bisa dilihat di GET /api/features dan GET /api/features/:id
 const FEATURE_ROUTES = [
   { id: 'generator', name: 'Alight Motion Premium', path: '/alight-motion', aliases: ['/generator', '/alight', '/am'],
     api: ['/api/verif', '/api/magiclink', '/api/status', '/api/video', '/api/redeem', '/api/redeems/active', '/api/redeems/claimed'] },
-  { id: 'netflix', name: 'Netflix Token', path: '/netflix', aliases: ['/netflix-token'],
-    api: ['/api/netflix/check-quota', '/api/netflix/generate', '/api/netflix/history'] },
   { id: 'hdfoto', name: 'HD Foto', path: '/hd-foto', aliases: ['/hdfoto', '/hd'],
     api: ['/api/hd/check-quota', '/api/hd/upscale'] },
   { id: 'tempmail', name: 'Temp Mail', path: '/temp-mail', aliases: ['/tempmail', '/mail'],
     api: ['/api/tempmail/check-quota', '/api/tempmail/generate', '/api/tempmail/inbox', '/api/tempmail/history'] },
+  { id: 'apikey', name: 'API Key', path: '/api-key', aliases: ['/apikey', '/api-docs'],
+    api: ['/api/apikey/status', '/api/apikey/create', '/api/apikey/revoke'].concat(Object.keys(API_SERVICES)) },
   { id: 'orders', name: 'Orderan Saya', path: '/orderan', aliases: ['/orders', '/order'],
     api: ['/api/orders/my'] },
   { id: 'vipshop', name: 'Beli VIP', path: '/beli-vip', aliases: ['/vip', '/vipshop', '/vip-shop'],
@@ -1330,7 +1438,6 @@ const htmlTemplate = `<!DOCTYPE html>
     --warn: #fbbf24; --warn-soft: rgba(251,191,36,0.12);
     --err: #f87171; --err-soft: rgba(248,113,113,0.12);
     --info: #60a5fa; --info-soft: rgba(96,165,250,0.12);
-    --netflix: #e50914;
   }
   * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
   html, body { width:100%; max-width:100%; overflow-x:hidden; margin:0; padding:0; background:var(--bg-0); color:var(--text-0); font-family:'Inter',system-ui,sans-serif; font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; }
@@ -1361,8 +1468,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .btn-ok:hover:not(:disabled) { background:#3ecf70; }
   .btn-err { background:var(--err); color:white; }
   .btn-err:hover:not(:disabled) { background:#e85c5c; }
-  .btn-netflix { background:var(--netflix); }
-  .btn-netflix:hover:not(:disabled) { background:#c4070f; }
   .btn-warn { background:var(--warn); color:#3a2800; }
   .btn-warn:hover:not(:disabled) { background:#e6ac1e; }
   .btn-info { background:var(--info); }
@@ -1379,7 +1484,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .nav-link { display:flex; align-items:center; gap:10px; width:100%; padding:10px 12px; border-radius:9px; background:transparent; color:var(--text-1); font-size:13px; font-weight:500; border:1px solid transparent; cursor:pointer; text-align:left; font-family:inherit; transition:background 0.12s, color 0.12s, border-color 0.12s; }
   .nav-link:hover { background:var(--bg-2); color:var(--text-0); }
   .nav-link.active { background:var(--accent-soft); color:var(--accent); border-color:rgba(139,124,246,0.3); font-weight:600; }
-  .nav-link.netflix-nav.active { background:rgba(229,9,20,0.12); color:#ff6b6b; border-color:rgba(229,9,20,0.3); }
   .nav-link.orders-nav.active { background:rgba(96,165,250,0.12); color:#7dd3fc; border-color:rgba(96,165,250,0.3); }
   .nav-section-label { font-size:10px; font-weight:700; color:var(--text-2); text-transform:uppercase; letter-spacing:0.1em; padding:14px 12px 6px 12px; }
   .stat { background:var(--bg-2); border:1px solid var(--line-2); border-radius:10px; padding:11px 13px; display:flex; align-items:center; justify-content:space-between; }
@@ -1392,7 +1496,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .toast-success { background:#1a3a26; color:#a7f3c8; border:1px solid #2d5f3f; }
   .toast-error { background:#3a1a1f; color:#fecaca; border:1px solid #5f2d33; }
   .toast-info { background:#1f1a3a; color:#ddd6fe; border:1px solid #3d2f5f; }
-  .toast-netflix { background:#3a0a0c; color:#fecaca; border:1px solid #5f0a0d; }
   .toast-order { background:#0a2a3a; color:#bae6fd; border:1px solid #0a4a5f; }
   .prog { height:6px; background:var(--bg-0); border-radius:999px; overflow:hidden; }
   .prog-fill { height:100%; background:var(--accent); border-radius:999px; transition:width 0.25s; width:0%; }
@@ -1434,7 +1537,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .opt-row { display:flex; align-items:center; justify-content:space-between; padding:11px 13px; background:var(--bg-2); border:1px solid var(--line-2); border-radius:10px; cursor:pointer; margin-bottom:7px; transition:border-color 0.15s, background 0.15s; }
   .opt-row:hover { border-color:var(--line); background:var(--line); }
   .opt-row.selected { border-color:var(--accent); background:var(--accent-soft); }
-  .opt-row.netflix.selected { border-color:var(--netflix); background:rgba(229,9,20,0.1); }
   .countdown-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
   .countdown-cell { background:var(--bg-0); border:1px solid var(--line-2); border-radius:8px; padding:8px 4px; text-align:center; }
   .countdown-num { font-family:'IBM Plex Mono',monospace; font-size:18px; font-weight:800; color:var(--err); line-height:1; }
@@ -1516,7 +1618,6 @@ const htmlTemplate = `<!DOCTYPE html>
     --warn: #ff9f1c; --warn-soft: rgba(255,159,28,0.18);
     --err: #ff4d6d; --err-soft: rgba(255,77,109,0.18);
     --info: #4cc9f0; --info-soft: rgba(76,201,240,0.16);
-    --netflix: #e50914;
     --ink: #07041c;
   }
   html, body { font-family:'Comic Neue','Comic Sans MS',system-ui,sans-serif; font-size:14.5px; font-weight:700; }
@@ -1578,7 +1679,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .btn-info { background:var(--info); color:var(--ink); }
   .btn-info:hover:not(:disabled) { background:#86dbf5; }
   .btn-warn { background:var(--warn); color:var(--ink); }
-  .btn-netflix { background:var(--netflix); color:#fff; text-shadow:1px 1px 0 var(--ink); }
   .btn-hd { background:linear-gradient(135deg,#22d3ee,#6366f1); color:#fff; text-shadow:1px 1px 0 var(--ink); }
   .btn-sm { font-size:14px; }
   .btn-xs { font-size:12.5px; box-shadow:2px 2px 0 var(--ink); border-width:2.5px; }
@@ -1599,7 +1699,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .nav-link { color:var(--text-0); border:2.5px solid transparent; border-radius:10px; font-family:'Bangers',cursive; letter-spacing:0.06em; font-size:16px; font-weight:400; }
   .nav-link:hover { background:var(--bg-2); border-color:var(--ink); transform:translateX(3px) rotate(-0.5deg); }
   .nav-link.active { background:var(--accent); color:var(--ink); border-color:var(--ink); box-shadow:3px 3px 0 var(--ink); }
-  .nav-link.netflix-nav.active { background:var(--netflix); color:#fff; }
   .nav-link.orders-nav.active { background:var(--info); color:var(--ink); }
   .nav-link.hd-nav.active { background:#22d3ee; color:var(--ink); }
   .nav-link.tm-nav.active { background:#34d399; color:var(--ink); }
@@ -1616,7 +1715,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .toast-success { background:var(--ok); color:var(--ink); }
   .toast-error { background:var(--err); color:#fff; text-shadow:1px 1px 0 var(--ink); }
   .toast-info { background:var(--accent); color:var(--ink); }
-  .toast-netflix { background:var(--netflix); color:#fff; text-shadow:1px 1px 0 var(--ink); }
   .toast-order { background:var(--info); color:var(--ink); }
 
   .prog { height:14px; background:#120d33; border:2.5px solid var(--ink); border-radius:999px; }
@@ -1648,7 +1746,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .opt-row, .hist-item, .shop-item { border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); }
   .opt-row:hover { background:#3a3190; transform:translate(-1px,-1px); }
   .opt-row.selected { border-color:var(--accent); background:var(--accent-soft); box-shadow:3px 3px 0 var(--accent); }
-  .opt-row.netflix.selected { border-color:var(--netflix); box-shadow:3px 3px 0 var(--netflix); }
   .shop-item:hover { border-color:var(--accent); transform:translate(-2px,-2px) rotate(-0.5deg); box-shadow:5px 5px 0 var(--accent); }
   .hist-item-order-id { background:var(--info); color:var(--ink); border:2px solid var(--ink); }
   .link-line { border:2.5px solid var(--ink); background:#120d33; }
@@ -1721,9 +1818,9 @@ const htmlTemplate = `<!DOCTYPE html>
     </div>
     <div class="nav-section-label">Fitur</div>
     <button onclick="switchView('generator')" data-nav="generator" class="nav-link active"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Alight Motion</button>
-    <button onclick="switchView('netflix')" data-nav="netflix" class="nav-link netflix-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/></svg>Netflix Token</button>
     <button onclick="switchView('hdfoto')" data-nav="hdfoto" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>HD Foto<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('tempmail')" data-nav="tempmail" class="nav-link tm-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>Temp Mail</button>
+    <button onclick="switchView('apikey')" data-nav="apikey" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2m-5 5 3 3"/></svg>API Key</button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
     <div class="nav-section-label">Akun</div>
     <button onclick="switchView('vipshop')" data-nav="vipshop" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14"/></svg>Beli VIP<span class="badge badge-warn" style="margin-left:auto; font-size:9px; padding:1px 6px;">HOT</span></button>
@@ -1939,60 +2036,33 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
     </div>
 
-    <div id="section-netflix" class="hide" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card" style="padding:11px 13px; display:flex; align-items:center; justify-content:space-between; border-color:rgba(229,9,20,0.3);">
-        <div style="display:flex; align-items:center; gap:10px;">
-          <div style="width:34px; height:34px; border-radius:9px; background:linear-gradient(135deg,var(--netflix),#b20710); display:flex; align-items:center; justify-content:center; font-weight:900; color:white; font-size:15px;">N</div>
-          <div><div style="font-weight:700; font-size:13px;">Netflix Token</div><div style="font-size:10.5px; color:var(--err);">Premium access</div></div>
+    <div id="section-apikey" class="hide" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="card" style="display:flex; flex-direction:column; gap:9px;">
+        <div class="section-head">API Key</div>
+        <div id="api-key-preview" class="mono" style="font-size:11px; color:var(--text-1); word-break:break-all;">Memuat...</div>
+        <div id="api-newkey-box" class="hide" style="padding:10px; border:1px dashed var(--warn); border-radius:9px;">
+          <div style="font-size:11px; color:var(--warn); margin-bottom:6px;">Salin sekarang. Key hanya ditampilkan sekali.</div>
+          <div id="api-newkey" class="mono" style="font-size:11px; word-break:break-all; margin-bottom:7px;"></div>
+          <button onclick="apiCopyKey()" class="btn btn-ghost btn-xs">Salin Key</button>
         </div>
-        <span class="badge badge-ok"><span class="online-dot"></span>Ready</span>
+        <div style="display:flex; gap:7px;">
+          <button onclick="apiGenerateKey()" class="btn">Buat Key Baru</button>
+          <button onclick="apiDeleteKey()" class="btn btn-ghost">Hapus Key</button>
+        </div>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat" style="border-color:rgba(229,9,20,0.3);"><div><div class="stat-label">Kuota</div><div id="netflix-quota-display" class="stat-value">0</div></div></div>
-        <div class="stat" style="border-color:rgba(229,9,20,0.3);"><div><div class="stat-label">Reset</div><div id="netflix-reset-display" class="stat-value">24 Jam</div></div></div>
+        <div class="stat"><div><div class="stat-label">Total Request</div><div id="api-total" class="stat-value">0</div></div></div>
+        <div class="stat"><div><div class="stat-label">Kuota Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
+        <div class="stat"><div><div class="stat-label">Berhasil</div><div id="api-success" class="stat-value">0</div></div></div>
+        <div class="stat"><div><div class="stat-label">Gagal</div><div id="api-failed" class="stat-value">0</div></div></div>
       </div>
-      <div style="padding:10px 12px; background:var(--err-soft); border:1px solid rgba(248,113,113,0.25); border-radius:10px; font-size:11px; color:var(--err); display:flex; gap:6px; align-items:flex-start;">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Quota sama</strong> dengan semua fitur — setiap generate = -1 quota</span>
+      <div class="card">
+        <div class="section-head">Request Terbaru (live)</div>
+        <div id="api-logs" style="display:flex; flex-direction:column; gap:5px; font-size:11px; max-height:220px; overflow-y:auto;"></div>
       </div>
-      <div class="card" style="border-color:rgba(229,9,20,0.3); display:flex; flex-direction:column; gap:12px;">
-        <div class="section-head" style="color:var(--err);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="2" y="2" width="20" height="20" rx="2"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/></svg>Pilih Plan</div>
-        <div id="plan-options">
-          <div class="opt-row netflix" data-plan="premium" onclick="selectNetflixPlan('premium')"><div><div style="font-weight:700; font-size:12.5px;">🏆 Premium</div><div style="font-size:10px; color:var(--text-2);">4K + HDR • 4 Screen</div></div><span style="font-size:11px; color:var(--err); font-weight:700;">1 Q</span></div>
-          <div class="opt-row netflix" data-plan="standard" onclick="selectNetflixPlan('standard')"><div><div style="font-weight:700; font-size:12.5px;">⭐ Standard</div><div style="font-size:10px; color:var(--text-2);">1080p • 2 Screen</div></div><span style="font-size:11px; color:var(--err); font-weight:700;">1 Q</span></div>
-          <div class="opt-row netflix" data-plan="basic" onclick="selectNetflixPlan('basic')"><div><div style="font-weight:700; font-size:12.5px;">📱 Basic</div><div style="font-size:10px; color:var(--text-2);">720p • 1 Screen</div></div><span style="font-size:11px; color:var(--err); font-weight:700;">1 Q</span></div>
-        </div>
-        <label style="display:flex; align-items:center; gap:8px; padding:9px 11px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:9px; cursor:pointer;">
-          <input type="checkbox" id="netflix-use-proxy" checked style="accent-color:var(--netflix);">
-          <span style="font-size:11.5px; color:var(--text-1);">Gunakan Proxy</span>
-        </label>
-        <button id="btn-generate-netflix" onclick="handleGenerateNetflix()" class="btn btn-netflix"><span id="netflix-btn-text">Generate Token</span></button>
-      </div>
-      <div id="netflix-loading" class="hide card" style="border-color:rgba(229,9,20,0.3);">
-        <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
-          <div style="width:34px; height:34px; border-radius:9px; background:var(--err-soft); display:flex; align-items:center; justify-content:center;">
-            <svg class="animate-spin" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-opacity="0.3"/><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg>
-          </div>
-          <div><div style="font-weight:700; font-size:12px;">Memproses...</div><div id="netflix-status-text" style="font-size:10.5px; color:var(--text-2);">Menyiapkan browser</div></div>
-        </div>
-        <div class="prog"><div id="netflix-progress-fill" class="prog-fill" style="background:var(--netflix);"></div></div>
-        <p id="netflix-log-text" class="mono" style="font-size:10px; color:var(--text-2); margin-top:8px; text-align:center;">Initializing...</p>
-      </div>
-      <div id="netflix-results-container" class="hide" style="display:flex; flex-direction:column; gap:9px;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="section-head" style="margin:0; color:var(--err);">Hasil</div>
-          <button onclick="clearNetflixResults()" class="btn btn-ghost btn-xs">Bersihkan</button>
-        </div>
-        <div id="netflix-results-list" style="display:flex; flex-direction:column; gap:9px;"></div>
-      </div>
-      <div class="card" style="border-color:rgba(229,9,20,0.2);">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-          <div style="font-size:10px; font-weight:700; text-transform:uppercase; color:var(--err); letter-spacing:0.06em;">Riwayat</div>
-          <button onclick="loadNetflixHistory()" class="btn btn-ghost btn-xs">Refresh</button>
-        </div>
-        <div id="netflix-history-list" style="display:flex; flex-direction:column; gap:7px; max-height:220px; overflow-y:auto;">
-          <p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Memuat...</p>
-        </div>
+      <div class="card">
+        <div class="section-head">Cara Pakai</div>
+        <pre id="api-docs" class="mono" style="font-size:10.5px; white-space:pre-wrap; word-break:break-all; margin:0;"></pre>
       </div>
     </div>
 
@@ -2072,7 +2142,6 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="font-size:12px; font-weight:800; color:var(--warn); margin-bottom:9px;">✦ Keuntungan VIP</div>
         <div style="display:flex; flex-direction:column; gap:5px; font-size:11.5px; color:var(--text-1);">
           <div>✦ Generate AM premium terus menerus</div>
-          <div>✦ Generate Netflix tanpa batas</div>
           <div>✦ Kuota unlimited</div>
           <div>✦ Badge VIP eksklusif</div>
         </div>
@@ -2285,7 +2354,6 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px;">
           <button onclick="setAdminOrderFilter('all')" data-afilter="all" class="admin-order-filter btn btn-xs" style="background:var(--info); color:white;">Semua</button>
           <button onclick="setAdminOrderFilter('am')" data-afilter="am" class="admin-order-filter btn btn-ghost btn-xs">AM</button>
-          <button onclick="setAdminOrderFilter('netflix')" data-afilter="netflix" class="admin-order-filter btn btn-ghost btn-xs">NFLX</button>
           <button onclick="setAdminOrderFilter('hd')" data-afilter="hd" class="admin-order-filter btn btn-ghost btn-xs">HD</button>
           <button onclick="setAdminOrderFilter('tempmail')" data-afilter="tempmail" class="admin-order-filter btn btn-ghost btn-xs">MAIL</button>
         </div>
@@ -2463,8 +2531,6 @@ let userQuotaData = { usedQuota: 0, bonusQuota: 0, totalQuota: BASE_QUOTA, nextR
 let claimedRedeemCodes = {};
 let currentTransactionId = null;
 let cachedVipShopItems = [];
-let selectedNetflixPlan = 'premium';
-let netflixResults = [];
 let myOrders = [];
 let allOrders = [];
 let currentAdminOrderFilter = 'all';
@@ -2481,7 +2547,6 @@ let lastChatFetch = 0;
 let lastEmailsFetch = 0;
 let lastRedeemsFetch = 0;
 let lastAnnouncementsFetch = 0;
-let lastNetflixHistoryFetch = 0;
 let lastMyOrdersFetch = 0;
 let lastAdminOrdersFetch = 0;
 
@@ -2494,7 +2559,7 @@ let notifPollInterval = null;
 let lastNotifStatus = 'online';
 let currentNotifTitle = '';
 
-const CACHE_DURATION = { status:30000, video:60000, chat:15000, emails:30000, redeems:60000, announcements:60000, netflixHistory:30000, myOrders:15000, adminOrders:15000, onlineUsers:15000 };
+const CACHE_DURATION = { status:30000, video:60000, chat:15000, emails:30000, redeems:60000, announcements:60000, myOrders:15000, adminOrders:15000, onlineUsers:15000 };
 const memoryCache = {};
 
 function getCached(key) {
@@ -2719,7 +2784,6 @@ document.addEventListener('visibilitychange', () => {
     if (currentView === 'generator') fetchServerStatus(true);
     if (currentView === 'chat') loadGlobalChat(true);
     if (currentView === 'vipshop') loadUserTransactions();
-    if (currentView === 'netflix') loadNetflixHistory(true);
     if (currentView === 'orders') loadMyOrders(true);
   }
 });
@@ -2799,11 +2863,11 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-netflix','section-hdfoto','section-tempmail','section-orders','section-contact'].forEach(id => { document.getElementById(id).classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-apikey','section-hdfoto','section-tempmail','section-orders','section-contact'].forEach(id => { document.getElementById(id).classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
-  else if (viewName === 'netflix') { document.getElementById('section-netflix').classList.remove('hide'); loadNetflixHistory(); updateNetflixQuotaDisplay(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
+  else if (viewName === 'apikey') { document.getElementById('section-apikey').classList.remove('hide'); apiInit(); }
   else if (viewName === 'tempmail') { document.getElementById('section-tempmail').classList.remove('hide'); tmInit(); }
   else if (viewName === 'vipshop') {
     document.getElementById('section-vipshop').classList.remove('hide');
@@ -2905,9 +2969,9 @@ function renderMyOrders() {
   document.getElementById('my-orders-am').innerText = myOrders.filter(o => o.type === 'am').length;
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">' + (search ? 'Tidak cocok' : 'Belum ada') + '</p>'; return; }
   container.innerHTML = filtered.map(o => {
-    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'netflix' ? '🎬' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
-    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'netflix' ? 'Netflix' : o.type === 'hd' ? 'HD Foto' : o.type === 'tempmail' ? 'Temp Mail' : o.type === 'apk' ? 'APK Build' : 'Unknown';
-    const typeBadge = o.type === 'am' ? 'badge-accent' : o.type === 'netflix' ? 'badge-err' : o.type === 'hd' ? 'badge-ok' : o.type === 'tempmail' ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
+    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
+    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'tempmail' ? 'Temp Mail' : o.type === 'apk' ? 'APK Build' : 'Unknown';
+    const typeBadge = o.type === 'am' ? 'badge-accent' : o.type === 'hd' ? 'badge-ok' : o.type === 'tempmail' ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     return '<div class="hist-item">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
@@ -2959,7 +3023,7 @@ function renderAdminOrders() {
   if (search) filtered = filtered.filter(o => (o.orderId||'').toLowerCase().includes(search) || (o.username||'').toLowerCase().includes(search) || (o.detail||'').toLowerCase().includes(search));
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px;">Tidak ada</p>'; return; }
   container.innerHTML = filtered.slice(0, 100).map(o => {
-    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'netflix' ? '🎬' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
+    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
     return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:7px;">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:4px;">' +
@@ -3310,106 +3374,77 @@ async function tmInit() {
   tmStartPolling();
 }
 
-function selectNetflixPlan(plan) {
-  selectedNetflixPlan = plan;
-  document.querySelectorAll('.opt-row[data-plan]').forEach(el => { el.classList.toggle('selected', el.dataset.plan === plan); });
+// ====== API KEY (CLIENT) ======
+var apiPollTimer = null;
+var apiPlainKey = '';
+
+async function apiCall(action) {
+  var res = await fetch('/api/apikey/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') }) });
+  var data = await res.json();
+  if (!data.success) throw new Error(data.message || 'Gagal');
+  return data;
 }
 
-function updateNetflixQuotaDisplay() {
-  const el = document.getElementById('netflix-quota-display');
-  if (el) {
-    if (isAdminUser || isVipUser) { el.innerText = '∞'; el.style.color = 'var(--err)'; }
-    else { const remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
-  }
-  const resetEl = document.getElementById('netflix-reset-display');
-  if (resetEl) resetEl.innerText = (isAdminUser || isVipUser) ? '∞' : '24 Jam';
+function apiRender(data) {
+  var k = data.key || {};
+  var q = data.quota;
+  document.getElementById('api-key-preview').innerText = data.hasKey ? 'Key aktif: ' + k.preview : 'Belum ada API key';
+  document.getElementById('api-total').innerText = k.totalRequests || 0;
+  document.getElementById('api-success').innerText = k.successRequests || 0;
+  document.getElementById('api-failed').innerText = k.failedRequests || 0;
+  document.getElementById('api-quota').innerText = q.unlimited ? 'Unlimited' : q.used + '/' + q.total;
+  var logs = k.logs || [];
+  document.getElementById('api-logs').innerHTML = logs.length ? logs.map(function(l) {
+    return '<div class="hist-item">' + escapeHtml(new Date(l.at).toLocaleString('id-ID')) + ' • ' + escapeHtml(l.service) + ' • ' + Number(l.code) + '</div>';
+  }).join('') : '<p style="color:var(--text-2); text-align:center;">Belum ada request</p>';
 }
 
-async function handleGenerateNetflix() {
-  if (!loggedInUsername) return showToast('Harus login!', 'error');
-  if (!guardServerOnline('Netflix')) return;
-  const useProxy = document.getElementById('netflix-use-proxy').checked;
-  const btn = document.getElementById('btn-generate-netflix');
-  const btnText = document.getElementById('netflix-btn-text');
-  const loadingEl = document.getElementById('netflix-loading');
-  const statusText = document.getElementById('netflix-status-text');
-  const logText = document.getElementById('netflix-log-text');
-  const progressFill = document.getElementById('netflix-progress-fill');
-  btn.disabled = true; btnText.innerText = 'Memproses...';
-  loadingEl.classList.remove('hide'); progressFill.style.width = '0%';
-  statusText.innerText = 'Menyiapkan'; logText.innerText = 'Initializing...';
+function apiRenderDocs() {
+  var base = location.origin;
+  var head = ' -H "X-apikey: API_KEY_ANDA"';
+  document.getElementById('api-docs').textContent = [
+    'HD Foto (1 kuota)', 'curl "' + base + '/api/unsclape/image?send=URL_GAMBAR"' + head, '',
+    'Buat Temp Mail (1 kuota)', 'curl "' + base + '/api/tempmail/sendmail"' + head, '',
+    'Cek Inbox (gratis)', 'curl "' + base + '/api/tempmail/sendinbox?inbox=EMAIL"' + head
+  ].join(String.fromCharCode(10));
+}
+
+async function apiRefresh() {
+  if (currentView !== 'apikey' || !loggedInUsername) return apiStopPolling();
+  if (!isPageVisible) return;
+  try { apiRender(await apiCall('status')); }
+  catch (e) { document.getElementById('api-key-preview').innerText = e.message; }
+}
+function apiStopPolling() { if (apiPollTimer) { clearInterval(apiPollTimer); apiPollTimer = null; } }
+function apiInit() {
+  apiPlainKey = '';
+  document.getElementById('api-newkey').innerText = '';
+  document.getElementById('api-newkey-box').classList.add('hide');
+  apiRenderDocs(); apiRefresh(); apiStopPolling();
+  apiPollTimer = setInterval(apiRefresh, 5000);
+}
+async function apiGenerateKey() {
+  if (!confirm('Buat API key baru? Key lama langsung tidak berlaku.')) return;
   try {
-    const quotaRes = await fetch('/api/netflix/check-quota?username=' + encodeURIComponent(loggedInUsername));
-    const quotaData = await quotaRes.json();
-    if (!quotaData.success) throw new Error(quotaData.message || 'Gagal cek');
-    if (!quotaData.allowed) throw new Error(quotaData.message || 'Quota habis!');
-    statusText.innerText = 'Menggenerate...'; logText.innerText = 'Connecting...'; progressFill.style.width = '30%';
-    const genRes = await fetch('/api/netflix/generate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: loggedInUsername, plan: selectedNetflixPlan, useProxy }) });
-    const genData = await genRes.json();
-    progressFill.style.width = '80%';
-    if (genData.success && genData.result) {
-      progressFill.style.width = '100%'; statusText.innerText = '✅ Berhasil!'; logText.innerText = 'Success';
-      addNetflixResult(genData.result);
-      if (genData.quotaInfo) { userQuotaData.usedQuota = genData.quotaInfo.usedQuota || userQuotaData.usedQuota; updateQuotaDisplay(genData.quotaInfo); updateNetflixQuotaDisplay(); }
-      if (genData.orderId) showToast('✅ Order ID: ' + genData.orderId, 'order', 5000);
-      else showToast('Token berhasil!', 'netflix');
-      loadNetflixHistory(true);
-      setTimeout(() => loadingEl.classList.add('hide'), 2000);
-    } else {
-      if (genData.refilled) showToast(genData.message || 'Gagal! Kuota dikembalikan.', 'error', 4000);
-      else showToast(genData.message || 'Gagal', 'error');
-      if (genData.quotaInfo) { updateQuotaDisplay(genData.quotaInfo); updateNetflixQuotaDisplay(); }
-      else loadVerifiedEmails(true);
-      throw new Error(genData.message || 'Gagal');
-    }
-  } catch (err) {
-    statusText.innerText = '❌ Gagal'; logText.innerText = err.message;
-    if (!err.message.includes('dikembalikan')) showToast(err.message, 'error');
-    setTimeout(() => loadingEl.classList.add('hide'), 3000);
-  } finally { btn.disabled = false; btnText.innerText = 'Generate Token'; }
+    var data = await apiCall('create');
+    apiPlainKey = data.newKey;
+    document.getElementById('api-newkey').innerText = apiPlainKey;
+    document.getElementById('api-newkey-box').classList.remove('hide');
+    apiRender(data);
+    showToast('API key dibuat!', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
-
-function addNetflixResult(result) { netflixResults.unshift(result); renderNetflixResults(); document.getElementById('netflix-results-container').classList.remove('hide'); }
-
-function renderNetflixResults() {
-  const container = document.getElementById('netflix-results-list');
-  if (!container) return;
-  if (netflixResults.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px;">Belum ada</p>'; return; }
-  const NC = {US:'UNITED STATES',GB:'UNITED KINGDOM',DE:'GERMANY',FR:'FRANCE',JP:'JAPAN',KR:'SOUTH KOREA',IN:'INDIA',BR:'BRAZIL',CA:'CANADA',AU:'AUSTRALIA',ID:'INDONESIA',MY:'MALAYSIA',PH:'PHILIPPINES',SG:'SINGAPORE',TH:'THAILAND'};
-  container.innerHTML = netflixResults.map((r, i) => {
-    const countryName = NC[r.country] || r.country || 'Unknown';
-    return '<div class="hist-item" style="border-color:rgba(229,9,20,0.25);"><div style="display:flex; justify-content:space-between; margin-bottom:7px;"><span style="font-size:11.5px; font-weight:700; color:var(--err);">#' + (netflixResults.length - i) + ' • ' + escapeHtml((r.plan || selectedNetflixPlan).toUpperCase()) + '</span><span class="badge badge-err" style="font-size:9px;">' + escapeHtml(countryName) + '</span></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:7px;"><div><div style="font-size:9px; color:var(--text-2); text-transform:uppercase; font-weight:700;">Quality</div><div style="font-size:11px; font-weight:600;">' + escapeHtml(r.quality || 'HD') + '</div></div><div><div style="font-size:9px; color:var(--text-2); text-transform:uppercase; font-weight:700;">Expires</div><div style="font-size:11px; font-weight:600;">' + (r.expires ? new Date(r.expires).toLocaleDateString('id-ID') : '—') + '</div></div></div><div class="link-line" style="margin-bottom:6px;" onclick="copyNetflixLink(\\'' + escapeHtml(r.url).replace(/'/g, "\\\\'") + '\\')">' + escapeHtml(r.url) + '</div><button onclick="copyNetflixLink(\\'' + escapeHtml(r.url).replace(/'/g, "\\\\'") + '\\')" class="btn btn-netflix btn-sm" style="width:100%;">Copy Link</button></div>';
-  }).join('');
-}
-
-function copyNetflixLink(url) { navigator.clipboard.writeText(url).then(() => showToast('Tersalin!', 'netflix')).catch(() => showToast('Gagal', 'error')); }
-function clearNetflixResults() { netflixResults = []; renderNetflixResults(); document.getElementById('netflix-results-container').classList.add('hide'); }
-
-async function loadNetflixHistory(force = false) {
-  if (!loggedInUsername) return;
-  const now = Date.now();
-  if (!force && now - lastNetflixHistoryFetch < CACHE_DURATION.netflixHistory) { const cached = getCached('netflixHistory'); if (cached) { renderNetflixHistory(cached); return; } }
-  const container = document.getElementById('netflix-history-list');
-  if (!container) return;
-  container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px;">Memuat...</p>';
+async function apiDeleteKey() {
+  if (!confirm('Hapus API key?')) return;
   try {
-    const res = await fetch('/api/netflix/history?username=' + encodeURIComponent(loggedInUsername));
-    const data = await res.json();
-    lastNetflixHistoryFetch = now; setCache('netflixHistory', data, CACHE_DURATION.netflixHistory); renderNetflixHistory(data);
-  } catch(e) { container.innerHTML = '<p style="font-size:11px; color:var(--err); text-align:center; padding:8px;">Gagal</p>'; }
+    var data = await apiCall('revoke');
+    apiPlainKey = '';
+    document.getElementById('api-newkey-box').classList.add('hide');
+    apiRender(data);
+    showToast('API key dihapus', 'success');
+  } catch (e) { showToast(e.message, 'error'); }
 }
-
-function renderNetflixHistory(data) {
-  const container = document.getElementById('netflix-history-list');
-  if (!container) return;
-  if (data.success && data.results && data.results.length > 0) {
-    const NC = {US:'UNITED STATES',GB:'UNITED KINGDOM',DE:'GERMANY',FR:'FRANCE',JP:'JAPAN',KR:'SOUTH KOREA',IN:'INDIA',BR:'BRAZIL',CA:'CANADA',AU:'AUSTRALIA',ID:'INDONESIA',MY:'MALAYSIA',PH:'PHILIPPINES',SG:'SINGAPORE',TH:'THAILAND'};
-    container.innerHTML = data.results.map(r => {
-      const countryName = NC[r.country] || r.country || 'Unknown';
-      return '<div class="hist-item" style="border-color:rgba(229,9,20,0.2);"><div style="display:flex; justify-content:space-between; margin-bottom:3px;"><span style="font-size:11px; font-weight:700; color:var(--err);">' + escapeHtml(r.plan || 'premium').toUpperCase() + '</span><span style="font-size:9px; color:var(--text-2);">' + new Date(r.timestamp).toLocaleDateString('id-ID') + '</span></div><div style="font-size:10px; color:var(--text-2);">' + escapeHtml(countryName) + ' • ' + escapeHtml(r.quality || 'HD') + '</div><div class="link-line" style="margin-top:6px; font-size:10px;" onclick="copyNetflixLink(\\'' + escapeHtml(r.url).replace(/'/g, "\\\\'") + '\\')">' + escapeHtml(r.url) + '</div></div>';
-    }).join('');
-  } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Belum ada</p>';
-}
+function apiCopyKey() { if (apiPlainKey) navigator.clipboard.writeText(apiPlainKey).then(function() { showToast('Tersalin!', 'success'); }).catch(function() { showToast('Gagal', 'error'); }); }
 
 async function fetchServerStatus(force = false) {
   if (!isPageVisible && !force) return;
@@ -3572,7 +3607,6 @@ function applySession(data) {
   loadActiveRedeems();
   updateStatusUI(data.serverStatus);
   fetchFeaturedVideo(true);
-  updateNetflixQuotaDisplay();
   startOnlineTracking();
   // Register notifikasi ke server jika sudah aktif
   if (notificationsEnabled) registerNotificationToServer();
@@ -3608,7 +3642,7 @@ async function handleRedeemCodeMain() {
     if (data.success) {
       showToast(data.message, 'success');
       document.getElementById('redeem-code-input-main').value = '';
-      updateQuotaDisplay(data); updateNetflixQuotaDisplay();
+      updateQuotaDisplay(data);
       loadVerifiedEmails(true); loadActiveRedeems(true);
     } else showToast(data.message, 'error');
   } catch(e) { showToast('Gagal', 'error'); }
@@ -4000,7 +4034,6 @@ function applyVipSessionUpdate(s) {
   var pq = document.getElementById('profile-quota'); if (pq) pq.innerText = 'Unlimited';
   try { checkVipStatus(s); } catch (e) {}
   try { updateQuotaDisplay(s); } catch (e) {}
-  try { updateNetflixQuotaDisplay(); } catch (e) {}
 }
 
 function onQrisPaid(data) {
@@ -4284,7 +4317,6 @@ async function loadVerifiedEmails(force = false) {
 function renderVerifiedEmails(data) {
   updateQuotaStatusCard(data);
   handleCountdown(data);
-  updateNetflixQuotaDisplay();
 }
 
 function updateQuotaStatusCard(data) {
@@ -5268,66 +5300,27 @@ const server = http.createServer(async (req, res) => {
       const orders = Object.values(allOrdersData).sort((a, b) => b.timestamp - a.timestamp).slice(0, 500);
       jsonResponse(res, 200, { success: true, orders });
 
-    } else if (parsedUrl.pathname === '/api/netflix/check-quota' && req.method === 'GET') {
-      const username = parsedUrl.searchParams.get('username');
-      if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
-      const cleanUser = username.toLowerCase();
-      await checkAndExpireBonusQuota(cleanUser);
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan' });
-      const now = Date.now();
-      const twentyFourHours = 24 * 60 * 60 * 1000;
-      if (now - (userObj.lastResetTime || now) >= twentyFourHours) { userObj.activatedEmails = []; userObj.lastResetTime = now; await saveUserToDb(cleanUser, userObj); }
-      const isVipActive = userObj.vipUntil && userObj.vipUntil > now;
-      const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
-      const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Unlimited', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Quota habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      jsonResponse(res, 200, { success: true, allowed: true, message: 'Quota tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+    } else if (Object.prototype.hasOwnProperty.call(API_SERVICES, parsedUrl.pathname) && req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-apikey, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST' });
+      res.end();
 
-    } else if (parsedUrl.pathname === '/api/netflix/generate' && req.method === 'POST') {
-      const body = await readBody(req);
-      const { username, plan, useProxy } = JSON.parse(body);
-      const cleanUser = username ? username.toLowerCase() : '';
-      await checkAndExpireBonusQuota(cleanUser);
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 403, { success: false, message: 'User tidak valid!' });
-      if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Server offline!' });
-      const now = Date.now();
-      const twentyFourHours = 24 * 60 * 60 * 1000;
-      if (now - (userObj.lastResetTime || now) >= twentyFourHours) { userObj.activatedEmails = []; userObj.lastResetTime = now; }
-      const isVipActive = userObj.vipUntil && userObj.vipUntil > now;
-      const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
-      const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Quota habis!' });
-      const quotaEntry = 'netflix_' + now + '_' + Math.random().toString(36).substring(2, 6);
-      if (!userObj.isAdmin && !isVipActive) {
-        if (!userObj.activatedEmails) userObj.activatedEmails = [];
-        userObj.activatedEmails.push(quotaEntry);
-        if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
-        await saveUserToDb(cleanUser, userObj);
-      }
-      const genResult = await generateNetflixToken(plan || 'premium', useProxy);
-      if (!genResult.success) {
-        let refilled = false;
-        if (!userObj.isAdmin && !isVipActive) refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
-        const refreshedUser = await getUserFromDb(cleanUser);
-        const refreshedUsed = refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
-        return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Generate gagal! Kuota dikembalikan.' : (genResult.error || 'Gagal'), quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
-      }
-      const orderId = generateOrderId('NFLX');
-      await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'netflix', detail: (plan || 'premium').toUpperCase() + ' • ' + (genResult.quality || 'HD') + ' • ' + (genResult.country || 'US'), result: genResult.url, timestamp: now, quotaEntry });
-      const historyId = 'nf_' + now + '_' + Math.random().toString(36).substring(2, 8);
-      await saveNetflixResultToDb(historyId, { id: historyId, orderId, username: cleanUser, plan: genResult.plan, quality: genResult.quality, country: genResult.country, url: genResult.url, expires: genResult.expires, pool: genResult.pool, timestamp: now });
-      jsonResponse(res, 200, { success: true, orderId, result: genResult, quotaInfo: { usedQuota: userObj.isAdmin || isVipActive ? usedQuota : usedQuota + 1, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
+    } else if (Object.prototype.hasOwnProperty.call(API_SERVICES, parsedUrl.pathname) && (req.method === 'GET' || req.method === 'POST')) {
+      await handleApiRequest(req, res, parsedUrl, currentServerStatus);
 
-    } else if (parsedUrl.pathname === '/api/netflix/history' && req.method === 'GET') {
-      const username = parsedUrl.searchParams.get('username');
-      if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
-      const cleanUser = username.toLowerCase();
-      const allResults = await getNetflixResultsFromDb();
-      const myResults = Object.values(allResults).filter(r => r.username === cleanUser).sort((a, b) => b.timestamp - a.timestamp).slice(0, 20);
-      jsonResponse(res, 200, { success: true, results: myResults });
+    } else if (['/api/apikey/status', '/api/apikey/create', '/api/apikey/revoke'].indexOf(parsedUrl.pathname) !== -1 && req.method === 'POST') {
+      // Kelola key hanya dengan sesi login yang sah
+      let p = {};
+      try { p = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {}
+      const cleanUser = String(p.username || '').toLowerCase();
+      if (!cleanUser || /[.#$\[\]\/\s]/.test(cleanUser) || !p.token || !(await validateSessionToken(cleanUser, p.token)) || !(await getUserFromDb(cleanUser))) {
+        return jsonResponse(res, 401, { success: false, message: 'Sesi berakhir, silakan login ulang.' });
+      }
+      if (parsedUrl.pathname === '/api/apikey/create') {
+        const key = await apiCreateKey(cleanUser);
+        return jsonResponse(res, 200, Object.assign(await apiStatusFor(cleanUser), { newKey: key }));
+      }
+      if (parsedUrl.pathname === '/api/apikey/revoke') await apiRevokeKey(cleanUser);
+      jsonResponse(res, 200, await apiStatusFor(cleanUser));
 
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
       const username = parsedUrl.searchParams.get('username');
@@ -5974,6 +5967,7 @@ const server = http.createServer(async (req, res) => {
       if (cleanTarget === 'adminbaguss') return jsonResponse(res, 400, { success: false, message: 'Admin utama tidak dapat dihapus!' });
       const targetUser = await getUserFromDb(cleanTarget);
       if (!targetUser) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan!' });
+      if (targetUser.apiKeyHash) await remove(ref(db, 'apiKeys/' + targetUser.apiKeyHash));
       await deleteUserFromDb(cleanTarget);
       const vipAccounts = await getVipAccountsFromDb();
       for (const [id, acc] of Object.entries(vipAccounts)) {
@@ -6055,6 +6049,10 @@ const server = http.createServer(async (req, res) => {
       if (!userData) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan.' });
       await saveUserToDb(cleanNew, userData);
       await set(ref(db, `users/${cleanOld}`), null);
+      if (userData.apiKeyHash) {
+        const keyRec = await apiGetKeyRecord(userData.apiKeyHash);
+        if (keyRec) { keyRec.username = cleanNew; await apiSaveKeyRecord(userData.apiKeyHash, keyRec); }
+      }
       await renameSessionUser(String(req.headers['authorization'] || '').replace(/^Bearer\s+/i, ''), cleanOld, cleanNew);
       jsonResponse(res, 200, { success: true, newUsername: cleanNew });
 
@@ -6322,9 +6320,9 @@ server.listen(PORT, () => {
   console.log('║  ──────────────────────────────────────────────────────────  ║');
   console.log('║  ✨ FITUR AKTIF:                                             ║');
   console.log('║  🎨 Alight Motion Premium                                    ║');
-  console.log('║  🎬 Netflix Token Generator                                  ║');
   console.log('║  🖼️  HD Foto Generator (Sebelum/Sesudah)                      ║');
   console.log('║  📧 Temp Mail (Riwayat Email + Inbox Terbaru)                ║');
+  console.log('║  🔑 API Key (HD Foto & Temp Mail)                            ║');
   console.log('║  🛒 VIP Shop & Transaksi                                     ║');
   console.log('║  📲 Bayar QR Otomatis + Aktivasi VIP Otomatis                ║');
   console.log('║  💬 Chat Global & Orderan                                    ║');
