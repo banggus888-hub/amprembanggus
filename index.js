@@ -1300,6 +1300,15 @@ const API_SERVICES = {
       return ownerApiRequest('/api/alightmotion/verifikasi', { email, url });
     }
   },
+  '/api/alightmotion/test': {
+    cost: 10, name: 'Alight Motion API Test',
+    run: async (ctx) => {
+      const email = String(ctx.params.get('email') || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw apiError(400, 'Parameter email tidak valid.');
+      const result = await ownerApiRequest('/api/alightmotion/magiclink', { email });
+      return { test: true, service: 'Alight Motion', email, result };
+    }
+  },
   '/api/Netflixtolem/sendtoken': {
     cost: 10, name: 'Netflix Send Token',
     run: async (ctx) => {
@@ -2290,7 +2299,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="font-size:12px; font-weight:800; color:var(--warn); margin-bottom:9px;">✦ Keuntungan VIP</div>
         <div style="display:flex; flex-direction:column; gap:5px; font-size:11.5px; color:var(--text-1);">
           <div>✦ Generate AM premium terus menerus</div>
-          <div>✦ Limit Request unlimited</div>
+          <div>✦ Limit Request mengikuti paket akun</div>
           <div>✦ Badge VIP eksklusif</div>
         </div>
       </div>
@@ -3593,6 +3602,7 @@ function apiRenderDocs() {
   document.getElementById('api-docs').textContent = [
     'Semua endpoint memakai 10 request. Header X-apikey wajib.',
     'Magic link Alight Motion', 'curl "' + base + '/api/alightmotion/magiclink?email=EMAIL"' + head, '',
+    'Test API Alight Motion', 'curl "' + base + '/api/alightmotion/test?email=EMAIL"' + head, '',
     'Verifikasi Alight Motion', 'curl "' + base + '/api/alightmotion/verifikasi?email=EMAIL&url=MAGIC_LINK"' + head, '',
     'Netflix send token', 'curl "' + base + '/api/Netflixtolem/sendtoken?send=VALUE"' + head, '',
     'HD Foto', 'curl "' + base + '/api/unsclape/image?send=URL_GAMBAR"' + head, '',
@@ -4005,7 +4015,7 @@ function applySession(data) {
   document.getElementById('drawer-logout-btn').classList.remove('hide');
   document.getElementById('profile-uname').innerText = data.username;
   document.getElementById('profile-role').innerText = data.isAdmin ? 'Admin' : (data.isVip ? 'VIP Member' : 'Standard');
-  document.getElementById('profile-quota').innerText = data.isAdmin || data.isVip ? 'Unlimited' : (BASE_QUOTA + (data.bonusQuota || 0) - data.usedQuota);
+  document.getElementById('profile-quota').innerText = data.isAdmin ? 'Unlimited' : Math.max(0, ((data.totalQuota || (BASE_QUOTA + (data.bonusQuota || 0))) - (data.usedQuota || 0)) * 10).toLocaleString('id-ID') + ' request';
   updateQuotaDisplay(data);
   checkVipStatus(data);
   loadUserAnnouncements();
@@ -4437,7 +4447,7 @@ function applyVipSessionUpdate(s) {
   isVipUser = !!s.isVip;
   var dr = document.getElementById('drawer-role'); if (dr) dr.innerText = 'VIP Member';
   var pr = document.getElementById('profile-role'); if (pr) pr.innerText = 'VIP Member';
-  var pq = document.getElementById('profile-quota'); if (pq) pq.innerText = 'Unlimited';
+  var pq = document.getElementById('profile-quota'); if (pq) pq.innerText = s.isAdmin ? 'Unlimited' : Math.max(0, ((s.totalQuota || (BASE_QUOTA + (s.bonusQuota || 0))) - (s.usedQuota || 0)) * 10).toLocaleString('id-ID') + ' request';
   try { checkVipStatus(s); } catch (e) {}
   try { updateQuotaDisplay(s); } catch (e) {}
 }
@@ -4883,7 +4893,13 @@ async function loadAdminVipList() {
     const data = await res.json();
     const container = document.getElementById('admin-vip-list');
     if (data.success && Object.keys(data.vipUsers).length > 0) {
-      container.innerHTML = Object.entries(data.vipUsers).map(([uname, val]) => '<div style="display:flex; justify-content:space-between; align-items:center; padding:7px 9px; background:var(--bg-0); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div><span style="color:var(--warn); font-weight:700;">' + uname + '</span><span style="color:var(--text-2); display:block; font-size:9px;">Exp: ' + new Date(val.vipUntil).toLocaleDateString('id-ID') + '</span></div><button onclick="handleRemoveVip(\\'' + uname + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">Hapus</button></div>').join('');
+      container.innerHTML = Object.entries(data.vipUsers).map(([uname, val]) => {
+        const total = Number(val.requestLimit || 0);
+        const used = Number(val.requestUsed || 0);
+        const remaining = Math.max(0, total - used);
+        const quotaText = remaining + '/' + total + ' request tersisa';
+        return '<div style="display:flex; justify-content:space-between; align-items:center; padding:7px 9px; background:var(--bg-0); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div><span style="color:var(--warn); font-weight:700;">' + uname + '</span><span style="color:var(--text-2); display:block; font-size:9px;">Limit: ' + quotaText + '</span></div><button onclick="handleRemoveVip(\\'' + uname + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">Hapus</button></div>';
+      }).join('');
     } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Tidak ada</p>';
   } catch(e) {}
 }
@@ -4928,7 +4944,11 @@ async function loadVipAccounts() {
       const now = Date.now();
       container.innerHTML = Object.entries(data.vipAccounts).map(([uname, val]) => {
         const isActive = Number(val.requestLimit || 0) > 0;
-        return '<div style="padding:9px 11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(uname) + '</div><div class="mono" style="font-size:10px; color:var(--text-2);">Pwd: ' + escapeHtml(val.password) + '</div><div class="mono" style="font-size:10px;color:var(--warn);">' + Number(val.requestLimit || 0).toLocaleString('id-ID') + ' request</div></div><span class="badge ' + (isActive ? 'badge-ok' : 'badge-err') + '">' + (isActive ? Number(val.requestLimit).toLocaleString('id-ID') + ' REQUEST' : 'HABIS') + '</span></div><div style="display:flex; justify-content:space-between; align-items:center; font-size:10px;"><span style="color:var(--warn);">⭐ s/d ' + new Date(val.vipUntil).toLocaleDateString('id-ID') + '</span><div style="display:flex; gap:3px;"><button onclick="copyVipCredentials(\\'' + escapeHtml(uname) + '\\', \\'' + escapeHtml(val.password) + '\\')" class="btn btn-ghost btn-xs">📋</button><button onclick="deleteVipAccount(\\'' + escapeHtml(uname) + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">🗑</button></div></div></div>';
+        const total = Number(val.requestLimit || 0);
+        const used = Number(val.requestUsed || 0);
+        const remaining = Math.max(0, Number(val.requestRemaining ?? (total - used)));
+        const isActive = remaining > 0;
+        return '<div style="padding:9px 11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(uname) + '</div><div class="mono" style="font-size:10px; color:var(--text-2);">Pwd: ' + escapeHtml(val.password) + '</div><div class="mono" style="font-size:10px;color:var(--warn);">' + remaining.toLocaleString('id-ID') + '/' + total.toLocaleString('id-ID') + ' request tersisa</div></div><span class="badge ' + (isActive ? 'badge-ok' : 'badge-err') + '">' + (isActive ? remaining.toLocaleString('id-ID') + ' REQUEST' : 'HABIS') + '</span></div><div style="display:flex; justify-content:space-between; align-items:center; font-size:10px;"><span style="color:var(--warn);">⭐ Limit akun: ' + total.toLocaleString('id-ID') + ' request</span><div style="display:flex; gap:3px;"><button onclick="copyVipCredentials(\\'' + escapeHtml(uname) + '\\', \\'' + escapeHtml(val.password) + '\\')" class="btn btn-ghost btn-xs">📋</button><button onclick="deleteVipAccount(\\'' + escapeHtml(uname) + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">🗑</button></div></div></div>';
       }).join('');
     } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Belum ada</p>';
   } catch(e) {}
@@ -4998,14 +5018,23 @@ function renderUserList() {
     else if (u.isVip) { badgeClass = 'badge-accent'; badgeText = '⭐ VIP'; borderColor = 'rgba(139,124,246,0.45)'; }
     let quotaText = '', quotaColor = 'var(--info)';
     if (u.isAdmin) { quotaText = '∞ Unlimited'; quotaColor = 'var(--warn)'; }
-    else if (u.isVip) { quotaText = '⭐ Unlimited'; quotaColor = 'var(--accent)'; }
-    else { quotaText = u.usedQuota + '/' + u.totalQuota + ' (+' + u.bonusQuota + ')'; quotaColor = u.usedQuota >= u.totalQuota ? 'var(--err)' : 'var(--info)'; }
+    else {
+      const usedRequests = Number(u.usedQuota || 0) * 10;
+      const totalRequests = Number(u.totalQuota || 0) * 10;
+      const remainingRequests = Math.max(0, totalRequests - usedRequests);
+      quotaText = remainingRequests.toLocaleString('id-ID') + '/' + totalRequests.toLocaleString('id-ID') + ' request';
+      quotaColor = remainingRequests <= 0 ? 'var(--err)' : (u.isVip ? 'var(--accent)' : 'var(--info)');
+    }
     let resetText = '';
     if (u.isResetDue) resetText = '🔄 Reset Tersedia';
     else if (u.nextResetTime > now) { const msLeft = u.nextResetTime - now; resetText = '⏱ ' + Math.floor(msLeft / 3600000) + 'j ' + Math.floor((msLeft % 3600000) / 60000) + 'm'; }
     else resetText = '✓ Baru direset';
     let vipText = '';
-    if (u.isVip && u.vipUntil) vipText = '⭐ VIP s/d ' + new Date(u.vipUntil).toLocaleDateString('id-ID');
+    if (u.isVip) {
+      const vipTotal = Number(u.requestLimit || (u.totalQuota || 0) * 10);
+      const vipUsed = Number(u.usedQuota || 0) * 10;
+      vipText = '⭐ VIP • sisa ' + Math.max(0, vipTotal - vipUsed).toLocaleString('id-ID') + '/' + vipTotal.toLocaleString('id-ID') + ' request';
+    }
     const safeUser = u.username.replace(/'/g, "\\\\'");
     return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid ' + borderColor + '; border-radius:7px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><span class="mono" style="font-weight:700; color:var(--text-0); font-size:11.5px;">' + escapeHtml(u.username) + '</span><span class="badge ' + badgeClass + '" style="font-size:9px;">' + badgeText + '</span></div><div style="font-size:9.5px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px;">📧 ' + escapeHtml(u.email) + '</div></div></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; font-size:9.5px;"><div style="padding:5px; background:var(--info-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Limit Request</div><div class="mono" style="color:' + quotaColor + '; font-weight:700;">' + quotaText + '</div></div><div style="padding:5px; background:var(--accent-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Reset</div><div class="mono" style="color:var(--accent); font-weight:700;">' + resetText + '</div></div></div>' + (vipText ? '<div style="font-size:9.5px; color:var(--warn); margin-top:5px; font-weight:600;">' + vipText + '</div>' : '') + (u.activatedEmails && u.activatedEmails.length > 0 ? '<details style="margin-top:5px;"><summary style="font-size:9.5px; color:var(--info); cursor:pointer;">📨 ' + u.activatedEmails.length + ' email</summary><div style="margin-top:3px; padding-left:6px;">' + u.activatedEmails.slice(0, 10).map(e => '<div class="mono" style="font-size:9px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ' + escapeHtml(e) + '</div>').join('') + (u.activatedEmails.length > 10 ? '<div style="font-size:9px; color:var(--text-2); font-style:italic;">... +' + (u.activatedEmails.length - 10) + '</div>' : '') + '</div></details>' : '') + '<div style="display:flex; gap:4px; margin-top:6px; padding-top:6px; border-top:1px solid var(--line);"><button onclick="quickSetVip(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">⭐ VIP</button><button onclick="copyUsername(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">📋 Copy</button>' + (u.isAdmin && u.username === loggedInUsername ? '' : '<button onclick="deleteUserAccount(\\'' + safeUser + '\\', ' + (u.isAdmin ? 'true' : 'false') + ')" class="btn btn-ghost btn-xs" style="flex:1; color:var(--err);">🗑 Hapus</button>') + '</div></div>';
   }).join('');
@@ -6303,7 +6332,9 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
       for (const [id, acc] of Object.entries(vipAccounts)) {
         const userData = await getUserFromDb(acc.username);
-        enriched[id] = { ...acc, isActive: userData && userData.vipUntil > now, currentVipUntil: userData ? (userData.vipUntil || 0) : 0, exists: !!userData };
+        const requestLimit = Number((userData && userData.requestLimit) || acc.requestLimit || 0);
+        const requestUsed = Number(userData && userData.activatedEmails ? userData.activatedEmails.length : 0) * 10;
+        enriched[id] = { ...acc, requestLimit, requestUsed, requestRemaining: Math.max(0, requestLimit - requestUsed), exists: !!userData };
       }
       jsonResponse(res, 200, { success: true, vipAccounts: enriched });
 
@@ -6394,7 +6425,7 @@ const server = http.createServer(async (req, res) => {
         const lastReset = udata.lastResetTime || 0;
         const nextReset = lastReset + twentyFourHours;
         const isResetDue = false;
-        return { username: uname, email: udata.email || '-', isAdmin: !!udata.isAdmin, isVip: !!isVip, vipUntil: udata.vipUntil || 0, usedQuota, bonusQuota, totalQuota: (udata.baseQuota || BASE_QUOTA) + bonusQuota, lastResetTime: lastReset, nextResetTime: nextReset, isResetDue, activatedEmails: udata.activatedEmails || [], isVipAccount: !!udata.isVipAccount };
+        return { username: uname, email: udata.email || '-', isAdmin: !!udata.isAdmin, isVip: !!isVip, vipUntil: udata.vipUntil || 0, requestLimit: Number(udata.requestLimit || ((udata.baseQuota || BASE_QUOTA) + bonusQuota) * 10), usedQuota, bonusQuota, totalQuota: (udata.baseQuota || BASE_QUOTA) + bonusQuota, lastResetTime: lastReset, nextResetTime: nextReset, isResetDue, activatedEmails: udata.activatedEmails || [], isVipAccount: !!udata.isVipAccount };
       });
       userList.sort((a, b) => { if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1; if (a.isVip !== b.isVip) return a.isVip ? -1 : 1; return a.username.localeCompare(b.username); });
       const stats = { total: userList.length, admins: userList.filter(u => u.isAdmin).length, vips: userList.filter(u => u.isVip).length, regulars: userList.filter(u => !u.isAdmin && !u.isVip).length, resetDue: userList.filter(u => u.isResetDue).length };
