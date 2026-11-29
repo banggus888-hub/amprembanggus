@@ -1501,7 +1501,6 @@ function featureToJson(f) {
 // Dikumpulkan di memori lalu disimpan ke Firebase tiap 60 detik (tidak menulis per request).
 const ANALYTICS_HOUR = 60 * 60 * 1000;
 const ANALYTICS_KEEP_MS = 15 * 24 * ANALYTICS_HOUR;
-const ANALYTICS_TOP_USERS = 10;
 // Disimpan di jalur baru (v2) supaya tidak tercampur dengan data lama yang artinya berbeda.
 const ANALYTICS_DB_PATH = 'analytics/v2/hourly';
 // Hanya request API yang dikirim user yang dihitung (heartbeat online & polling analitik sendiri diabaikan).
@@ -1642,21 +1641,7 @@ async function analyticsReport(range) {
   const nowPeriod = collect(0, true);
   const prevPeriod = collect(hours, false);
 
-  const ranked = Object.entries(nowPeriod.users)
-    .map(([username, d]) => ({ username, r: d.r, q: Math.max(0, d.q), b: d.b, bi: d.bi }))
-    .sort((a, b) => (b.r - a.r) || (b.q - a.q))
-    .slice(0, ANALYTICS_TOP_USERS);
-  // Sisa limit tiap user diambil langsung dari database akun
-  const topUsers = await Promise.all(ranked.map(async (u) => {
-    let limit = null;
-    try {
-      const obj = await getUserFromDb(u.username);
-      if (obj) { const s = userRequestStats(obj); limit = { used: s.usedRequests, total: s.totalRequests, remaining: s.remainingRequests, isAdmin: !!obj.isAdmin }; }
-    } catch (e) {}
-    return Object.assign(u, { limit });
-  }));
-
-  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: prevPeriod.total, points: nowPeriod.points, activeUsers: Object.keys(nowPeriod.users).length, topUsers };
+  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: prevPeriod.total, points: nowPeriod.points, activeUsers: Object.keys(nowPeriod.users).length };
 }
 
 // Halaman HTML dengan ETag: browser yang masih menyimpan versi sama cukup menerima 304
@@ -2584,7 +2569,6 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="loadAdminAnalytics()" class="btn btn-ghost btn-xs">Refresh</button>
         </div>
         <div id="an-list" style="display:flex; flex-direction:column; gap:9px;"></div>
-        <div id="an-users" style="display:flex; flex-direction:column; gap:6px; margin-top:12px;"></div>
         <div id="an-note" style="font-size:10.5px; color:var(--text-2); margin-top:7px;"></div>
       </div>
     </div>
@@ -4025,14 +4009,6 @@ async function loadAdminAnalytics() {
       }
       return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + value + '</span>' + trend + analyticsChart(data.points.map(m.get)) + '</div>';
     }).join('');
-    var usersBox = document.getElementById('an-users');
-    var users = data.topUsers || [];
-    if (usersBox) {
-      usersBox.innerHTML = '<div style="font-size:11px; font-weight:800; color:var(--info);">Pengguna teratas • ' + analyticsNumber(data.activeUsers || 0) + ' user aktif</div>' + (users.length ? users.map(function(u) {
-        var lim = u.limit ? 'limit ' + Number(u.limit.used).toLocaleString('id-ID') + '/' + Number(u.limit.total).toLocaleString('id-ID') + ' request • sisa ' + Number(u.limit.remaining).toLocaleString('id-ID') : 'akun tidak ditemukan';
-        return '<div class="hist-item"><b>' + escapeHtml(u.username) + '</b> • ' + analyticsNumber(u.r) + ' request • ' + analyticsNumber(u.q) + ' limit terpakai • keluar ' + analyticsBytes(u.b) + ' • masuk ' + analyticsBytes(u.bi) + '<br><span style="color:var(--text-2);">' + lim + '</span></div>';
-      }).join('') : '<p style="font-size:11px; color:var(--text-2); font-style:italic;">Belum ada request user pada periode ini</p>');
-    }
     note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • hanya request API user (heartbeat online & polling analitik tidak dihitung) • otomatis tiap 30 detik';
   } catch (e) {
     if (seq !== analyticsSeq) return;
