@@ -864,6 +864,7 @@ async function refillQuotaIfNeeded(username, quotaEntry) {
       const idx = userObj.activatedEmails.indexOf(quotaEntry);
       if (idx > -1) {
         userObj.activatedEmails.splice(idx, 1);
+        analyticsQuota(username, -10);
         if (userObj.activatedEmails.length < ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = 0;
         await saveUserToDb(username, userObj);
         console.log(`[QUOTA REFILL] User ${username} - "${quotaEntry}" dikembalikan`);
@@ -1176,11 +1177,26 @@ async function apiGetKeyRecord(hash) {
 }
 async function apiSaveKeyRecord(hash, data) { await set(ref(db, 'apiKeys/' + hash), data); }
 
+// 1 poin limit di database = 10 request. Semua angka limit dibaca langsung dari data akun user di database.
+function userRequestStats(userObj) {
+  const u = userObj || {};
+  const baseQuota = Number(u.baseQuota || BASE_QUOTA);
+  const bonusQuota = Number(u.bonusQuota || 0);
+  const usedQuota = u.activatedEmails ? u.activatedEmails.length : 0;
+  const totalRequests = (baseQuota + bonusQuota) * 10;
+  const usedRequests = usedQuota * 10;
+  return {
+    usedRequests, totalRequests,
+    remainingRequests: Math.max(0, totalRequests - usedRequests),
+    baseRequests: baseQuota * 10,
+    bonusRequests: bonusQuota * 10
+  };
+}
+
 function apiQuotaInfo(userObj) {
   const unlimited = !!userObj.isAdmin;
-  const used = (userObj.activatedEmails ? userObj.activatedEmails.length : 0) * 10;
-  const total = ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0)) * 10;
-  return { unlimited, used, total, remaining: unlimited ? null : Math.max(0, total - used), usedRequests: used, totalRequests: total, remainingRequests: unlimited ? null : Math.max(0, total - used), unit: 'request' };
+  const s = userRequestStats(userObj);
+  return { unlimited, used: s.usedRequests, total: s.totalRequests, remaining: s.remainingRequests, usedRequests: s.usedRequests, totalRequests: s.totalRequests, remainingRequests: s.remainingRequests, unit: 'request' };
 }
 
 async function apiLoadUser(username) {
@@ -1339,8 +1355,8 @@ function apiReply(res, code, body, quota, totalRequests) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (quota) {
     res.setHeader('X-Request-Used', String(quota.used));
-    res.setHeader('X-Request-Limit', quota.unlimited ? 'admin' : String(quota.total));
-    res.setHeader('X-Request-Remaining', quota.unlimited ? 'admin' : String(quota.remaining));
+    res.setHeader('X-Request-Limit', String(quota.total));
+    res.setHeader('X-Request-Remaining', String(quota.remaining));
   }
   if (totalRequests !== undefined) res.setHeader('X-Request-Count', String(totalRequests));
   jsonResponse(res, code, Object.assign({ creator: API_CREATOR }, body));
@@ -1356,6 +1372,8 @@ async function handleApiRequest(req, res, parsedUrl, serverStatus) {
   const first = await apiGetKeyRecord(hash);
   if (!first) return invalid();
   const username = first.username;
+  res.analyticsUser = username;
+  res.analyticsApiKey = true;
 
   return apiWithLock(username, async () => {
     const record = await apiGetKeyRecord(hash);
@@ -1374,12 +1392,15 @@ async function handleApiRequest(req, res, parsedUrl, serverStatus) {
         userObj.activatedEmails.push(quotaEntry);
         if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
         await saveUserToDb(username, userObj);
+        analyticsQuota(username, service.cost);
       }
       body = { status: true, data: await service.run({ username, params: parsedUrl.searchParams }) };
     } catch (e) {
       code = e.status || 502;
       if (!e.status) console.error('[API] ' + parsedUrl.pathname + ':', e.message);
       body = { status: false, message: e.status ? e.message : 'Layanan gagal diproses. Limit Request tidak terpakai.' };
+      // Request gagal tidak boleh memotong limit: kembalikan jika sudah sempat dipotong
+      if (quotaEntry) { await refillQuotaIfNeeded(username, quotaEntry); quotaEntry = null; }
     }
 
     record.totalRequests = (record.totalRequests || 0) + 1;
@@ -1452,27 +1473,83 @@ function featureToJson(f) {
 // Dikumpulkan di memori lalu disimpan ke Firebase tiap 60 detik (tidak menulis per request).
 const ANALYTICS_HOUR = 60 * 60 * 1000;
 const ANALYTICS_KEEP_MS = 15 * 24 * ANALYTICS_HOUR;
+const ANALYTICS_TOP_USERS = 10;
+// Disimpan di jalur baru (v2) supaya tidak tercampur dengan data lama yang artinya berbeda.
+const ANALYTICS_DB_PATH = 'analytics/v2/hourly';
+// Hanya request API yang dikirim user yang dihitung (heartbeat online & polling analitik sendiri diabaikan).
+//   r  = request API dari user            ra = request lewat API key
+//   q  = limit request terpakai (bersih, sudah dikurangi refund)
+//   b  = data keluar: header + isi respons yang benar-benar dikirim server ke user
+//   bi = data masuk : header + isi request yang dikirim user ke server
+//   v  = kunjungan halaman                h  = halaman dilayani dari cache (304)
+//   e  = respons error 5xx pada request API
+const ANALYTICS_FIELDS = ['r', 'ra', 'q', 'b', 'bi', 'v', 'h', 'e'];
+const ANALYTICS_USER_FIELDS = ['r', 'q', 'b', 'bi'];
+const ANALYTICS_IGNORED_PATHS = ['/api/admin/analytics', '/api/online/heartbeat', '/api/online/count', '/api/online/offline'];
 let analyticsPending = {};
 
+function analyticsUserKey(name) {
+  return String(name || '').toLowerCase().trim().replace(/[.#$\[\]\/\s]/g, '_').slice(0, 40);
+}
+function analyticsEmpty() {
+  const t = { u: {} };
+  ANALYTICS_FIELDS.forEach(k => { t[k] = 0; });
+  return t;
+}
 function analyticsAdd(target, key, d) {
-  const t = target[key] || (target[key] = { r: 0, b: 0, v: 0, h: 0, e: 0 });
-  Object.keys(t).forEach(k => { t[k] += Number(d[k]) || 0; });
+  const t = target[key] || (target[key] = analyticsEmpty());
+  ANALYTICS_FIELDS.forEach(k => { t[k] += Number(d[k]) || 0; });
+  for (const [name, ud] of Object.entries(d.u || {})) {
+    const tu = t.u[name] || (t.u[name] = { r: 0, q: 0, b: 0, bi: 0 });
+    ANALYTICS_USER_FIELDS.forEach(k => { tu[k] += Number(ud[k]) || 0; });
+  }
+}
+function analyticsChunkBytes(chunk, enc) {
+  if (!chunk || typeof chunk === 'function') return 0;
+  if (typeof chunk === 'string') return Buffer.byteLength(chunk, typeof enc === 'string' ? enc : 'utf8');
+  return chunk.length || 0;
+}
+
+// Catat limit request yang dipotong (+) atau dikembalikan (-) untuk satu user.
+function analyticsQuota(username, requests) {
+  const name = analyticsUserKey(username);
+  analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, {
+    q: requests,
+    u: name ? { [name]: { q: requests } } : {}
+  });
 }
 
 function analyticsTrack(req, res) {
-  const socket = req.socket;
-  const startBytes = socket.bytesWritten || 0;
   const pathname = String(req.url || '/').split('?')[0];
+  const isApi = pathname.indexOf('/api/') === 0 && ANALYTICS_IGNORED_PATHS.indexOf(pathname) === -1;
+  let bodyOut = 0;
+  // Hitung byte respons satu per satu saat ditulis (akurat per request, tidak tercampur request lain di socket yang sama)
+  const origWrite = res.write, origEnd = res.end;
+  res.write = function (chunk, enc) { bodyOut += analyticsChunkBytes(chunk, enc); return origWrite.apply(this, arguments); };
+  res.end = function (chunk, enc) { if (!res.writableEnded) bodyOut += analyticsChunkBytes(chunk, enc); return origEnd.apply(this, arguments); };
+
   res.on('close', () => {
     const code = res.statusCode;
     const isPage = req.method === 'GET' && (pathname === '/' || !!findFeatureByPath(pathname)) && (code === 200 || code === 304);
-    analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, {
-      r: 1,
-      b: Math.max(0, (socket.bytesWritten || 0) - startBytes),
-      v: isPage ? 1 : 0,
-      h: isPage && code === 304 ? 1 : 0,
-      e: code >= 500 ? 1 : 0
-    });
+    const d = { v: isPage ? 1 : 0, h: isPage && code === 304 ? 1 : 0 };
+    if (isApi) {
+      let name = res.analyticsUser || req.analyticsUser || '';
+      if (!name) { try { name = new URL(req.url, 'http://x').searchParams.get('username') || ''; } catch (e) {} }
+      name = analyticsUserKey(name);
+      const headerOut = res._header ? Buffer.byteLength(res._header) : 0;
+      const headerIn = (req.rawHeaders || []).reduce((n, s) => n + Buffer.byteLength(String(s)) + 2, 0) + String(req.method || '').length + String(req.url || '').length + 12;
+      const bodyIn = Math.max(Number(req.headers['content-length']) || 0, req.analyticsBodyBytes || 0);
+      const out = headerOut + bodyOut;
+      const inn = headerIn + bodyIn;
+      d.r = 1;
+      d.ra = res.analyticsApiKey ? 1 : 0;
+      d.b = out;
+      d.bi = inn;
+      d.e = code >= 500 ? 1 : 0;
+      if (name) d.u = { [name]: { r: 1, b: out, bi: inn } };
+    }
+    if (!d.r && !d.v) return;
+    analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, d);
   });
 }
 
@@ -1480,8 +1557,14 @@ async function analyticsFlush() {
   const batch = analyticsPending;
   analyticsPending = {};
   for (const [key, d] of Object.entries(batch)) {
+    const updates = {};
+    ANALYTICS_FIELDS.forEach(k => { if (d[k]) updates[k] = increment(d[k]); });
+    for (const [name, ud] of Object.entries(d.u)) {
+      ANALYTICS_USER_FIELDS.forEach(k => { if (ud[k]) updates['u/' + name + '/' + k] = increment(ud[k]); });
+    }
+    if (!Object.keys(updates).length) continue;
     try {
-      await update(ref(db, 'analytics/hourly/' + key), { r: increment(d.r), b: increment(d.b), v: increment(d.v), h: increment(d.h), e: increment(d.e) });
+      await update(ref(db, ANALYTICS_DB_PATH + '/' + key), updates);
     } catch (err) {
       analyticsAdd(analyticsPending, key, d);
       console.error('[ANALYTICS]', err.message);
@@ -1493,31 +1576,59 @@ setInterval(analyticsFlush, 60 * 1000).unref();
 async function analyticsReport(range) {
   const hours = range === '7d' ? 168 : 24;
   const step = range === '7d' ? 6 : 1;
-  const snap = await get(child(ref(db), 'analytics/hourly'));
+  const snap = await get(child(ref(db), ANALYTICS_DB_PATH));
   const stored = snap.exists() ? snap.val() : {};
   const data = {};
   const now = Date.now();
   for (const [key, d] of Object.entries(stored)) {
-    if (now - Number(key) > ANALYTICS_KEEP_MS) remove(ref(db, 'analytics/hourly/' + key)).catch(() => {});
+    if (now - Number(key) > ANALYTICS_KEEP_MS) remove(ref(db, ANALYTICS_DB_PATH + '/' + key)).catch(() => {});
     else analyticsAdd(data, key, d);
   }
   for (const [key, d] of Object.entries(analyticsPending)) analyticsAdd(data, key, d);
 
   const current = Math.floor(now / ANALYTICS_HOUR) * ANALYTICS_HOUR;
-  const collect = (offset) => {
-    const total = { r: 0, b: 0, v: 0, h: 0, e: 0 };
+  const collect = (offset, withUsers) => {
+    const total = {};
+    ANALYTICS_FIELDS.forEach(k => { total[k] = 0; });
+    const users = {};
     const points = [];
     for (let i = hours - 1; i >= 0; i--) {
       const idx = hours - 1 - i;
-      if (idx % step === 0) points.push({ t: current - (i + offset) * ANALYTICS_HOUR, r: 0, b: 0, v: 0, h: 0, e: 0 });
-      const d = data[current - (i + offset) * ANALYTICS_HOUR];
+      const ts = current - (i + offset) * ANALYTICS_HOUR;
+      if (idx % step === 0) { const p = { t: ts }; ANALYTICS_FIELDS.forEach(k => { p[k] = 0; }); points.push(p); }
+      const d = data[ts];
       if (!d) continue;
-      Object.keys(total).forEach(k => { total[k] += d[k]; points[points.length - 1][k] += d[k]; });
+      ANALYTICS_FIELDS.forEach(k => { total[k] += d[k]; points[points.length - 1][k] += d[k]; });
+      if (withUsers) {
+        for (const [name, ud] of Object.entries(d.u)) {
+          const tu = users[name] || (users[name] = { r: 0, q: 0, b: 0, bi: 0 });
+          ANALYTICS_USER_FIELDS.forEach(k => { tu[k] += ud[k]; });
+        }
+      }
     }
-    return { total, points };
+    // limit terpakai bersih tidak pernah negatif (refund bisa jatuh di jam berbeda)
+    total.q = Math.max(0, total.q);
+    points.forEach(p => { p.q = Math.max(0, p.q); });
+    return { total, points, users };
   };
-  const nowPeriod = collect(0);
-  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: collect(hours).total, points: nowPeriod.points };
+  const nowPeriod = collect(0, true);
+  const prevPeriod = collect(hours, false);
+
+  const ranked = Object.entries(nowPeriod.users)
+    .map(([username, d]) => ({ username, r: d.r, q: Math.max(0, d.q), b: d.b, bi: d.bi }))
+    .sort((a, b) => (b.r - a.r) || (b.q - a.q))
+    .slice(0, ANALYTICS_TOP_USERS);
+  // Sisa limit tiap user diambil langsung dari database akun
+  const topUsers = await Promise.all(ranked.map(async (u) => {
+    let limit = null;
+    try {
+      const obj = await getUserFromDb(u.username);
+      if (obj) { const s = userRequestStats(obj); limit = { used: s.usedRequests, total: s.totalRequests, remaining: s.remainingRequests, isAdmin: !!obj.isAdmin }; }
+    } catch (e) {}
+    return Object.assign(u, { limit });
+  }));
+
+  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: prevPeriod.total, points: nowPeriod.points, activeUsers: Object.keys(nowPeriod.users).length, topUsers };
 }
 
 // Halaman HTML dengan ETag: browser yang masih menyimpan versi sama cukup menerima 304
@@ -2290,7 +2401,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="font-size:12px; font-weight:800; color:var(--warn); margin-bottom:9px;">✦ Keuntungan VIP</div>
         <div style="display:flex; flex-direction:column; gap:5px; font-size:11.5px; color:var(--text-1);">
           <div>✦ Generate AM premium terus menerus</div>
-          <div>✦ Limit Request unlimited</div>
+          <div>✦ Limit Request sesuai paket yang dibeli</div>
           <div>✦ Badge VIP eksklusif</div>
         </div>
       </div>
@@ -2444,6 +2555,7 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="loadAdminAnalytics()" class="btn btn-ghost btn-xs">Refresh</button>
         </div>
         <div id="an-list" style="display:flex; flex-direction:column; gap:9px;"></div>
+        <div id="an-users" style="display:flex; flex-direction:column; gap:6px; margin-top:12px;"></div>
         <div id="an-note" style="font-size:10.5px; color:var(--text-2); margin-top:7px;"></div>
       </div>
     </div>
@@ -2570,13 +2682,13 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="setUserFilter('admin')" data-filter="admin" class="user-filter-btn btn btn-ghost btn-xs">Admin</button>
           <button onclick="setUserFilter('vip')" data-filter="vip" class="user-filter-btn btn btn-ghost btn-xs">VIP</button>
           <button onclick="setUserFilter('regular')" data-filter="regular" class="user-filter-btn btn btn-ghost btn-xs">Reguler</button>
-          <button onclick="setUserFilter('reset')" data-filter="reset" class="user-filter-btn btn btn-ghost btn-xs">Reset Due</button>
+          <button onclick="setUserFilter('empty')" data-filter="empty" class="user-filter-btn btn btn-ghost btn-xs">Limit Habis</button>
         </div>
         <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:5px; margin-bottom:7px; text-align:center;">
           <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">Total</div><div id="stat-total" class="mono" style="font-size:11px; font-weight:800;">-</div></div>
           <div style="padding:5px; background:var(--warn-soft); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--warn); font-weight:700; text-transform:uppercase;">Admin</div><div id="stat-admins" class="mono" style="font-size:11px; font-weight:800; color:var(--warn);">-</div></div>
           <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">VIP</div><div id="stat-vips" class="mono" style="font-size:11px; font-weight:800; color:var(--accent);">-</div></div>
-          <div style="padding:5px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--info); font-weight:700; text-transform:uppercase;">Reset</div><div id="stat-reset" class="mono" style="font-size:11px; font-weight:800; color:var(--info);">-</div></div>
+          <div style="padding:5px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--info); font-weight:700; text-transform:uppercase;">Habis</div><div id="stat-reset" class="mono" style="font-size:11px; font-weight:800; color:var(--info);">-</div></div>
         </div>
         <div id="all-users-list" style="display:flex; flex-direction:column; gap:6px; max-height:250px; overflow-y:auto; font-size:11px;">
           <p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Klik Refresh...</p>
@@ -3219,8 +3331,7 @@ const HD_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 function updateHdQuotaDisplay() {
   const el = document.getElementById('hd-quota-display');
   if (el) {
-    if (isAdminUser) { el.innerText = '∞'; el.style.color = '#67e8f9'; }
-    else { const remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
+    { const remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
   }
   const resetEl = document.getElementById('hd-reset-display');
   if (resetEl) resetEl.innerText = isAdminUser ? '∞' : 'Reset 3 hari setelah habis';
@@ -3374,8 +3485,7 @@ function tmFormatDate(v) {
 function updateTempMailQuotaDisplay() {
   var el = document.getElementById('tm-quota-display');
   if (el) {
-    if (isAdminUser) { el.innerText = '∞'; el.style.color = '#6ee7b7'; }
-    else { var remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
+    { var remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
   }
   var resetEl = document.getElementById('tm-reset-display');
   if (resetEl) resetEl.innerText = isAdminUser ? '∞' : 'Reset 3 hari setelah habis';
@@ -3580,7 +3690,7 @@ function apiRender(data) {
   document.getElementById('api-total').innerText = k.totalRequests || 0;
   document.getElementById('api-success').innerText = k.successRequests || 0;
   document.getElementById('api-failed').innerText = k.failedRequests || 0;
-  document.getElementById('api-quota').innerText = q.unlimited ? 'Admin' : (q.usedRequests || q.used || 0) + '/' + (q.totalRequests || q.total || 0) + ' request';
+  document.getElementById('api-quota').innerText = (q.usedRequests || q.used || 0) + '/' + (q.totalRequests || q.total || 0) + ' request';
   var logs = k.logs || [];
   document.getElementById('api-logs').innerHTML = logs.length ? logs.map(function(l) {
     return '<div class="hist-item">' + escapeHtml(new Date(l.at).toLocaleString('id-ID')) + ' • ' + escapeHtml(l.service) + ' • ' + Number(l.code) + '</div>';
@@ -3826,11 +3936,14 @@ async function loadAdminAnalytics() {
     if (seq !== analyticsSeq) return;
     if (!data.success) throw new Error(data.message || 'Gagal memuat');
     var metrics = [
-      { name: 'Total permintaan', get: function(d) { return d.r; }, show: analyticsNumber },
-      { name: 'Total transfer data', get: function(d) { return d.b; }, show: analyticsBytes },
-      { name: 'Total kunjungan', get: function(d) { return d.v; }, show: analyticsNumber },
+      { name: 'Request user (API)', get: function(d) { return d.r; }, show: analyticsNumber },
+      { name: 'Request lewat API key', get: function(d) { return d.ra; }, show: analyticsNumber },
+      { name: 'Limit request terpakai', get: function(d) { return d.q; }, show: analyticsNumber },
+      { name: 'Data keluar (respons API ke user)', get: function(d) { return d.b; }, show: analyticsBytes },
+      { name: 'Data masuk (request dari user)', get: function(d) { return d.bi; }, show: analyticsBytes },
+      { name: 'Total kunjungan halaman', get: function(d) { return d.v; }, show: analyticsNumber },
       { name: 'Tingkat hit cache halaman', rate: true, get: function(d) { return analyticsPercent(d.h, d.v); } },
-      { name: 'Tingkat kesalahan 5xx', rate: true, bad: true, get: function(d) { return analyticsPercent(d.e, d.r); } }
+      { name: 'Tingkat kesalahan 5xx (API)', rate: true, bad: true, get: function(d) { return analyticsPercent(d.e, d.r); } }
     ];
     list.innerHTML = metrics.map(function(m) {
       var now = m.get(data.total);
@@ -3844,7 +3957,15 @@ async function loadAdminAnalytics() {
       }
       return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + value + '</span>' + trend + analyticsChart(data.points.map(m.get)) + '</div>';
     }).join('');
-    note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • dihitung sejak fitur ini dipasang • otomatis tiap 30 detik';
+    var usersBox = document.getElementById('an-users');
+    var users = data.topUsers || [];
+    if (usersBox) {
+      usersBox.innerHTML = '<div style="font-size:11px; font-weight:800; color:var(--info);">Pengguna teratas • ' + analyticsNumber(data.activeUsers || 0) + ' user aktif</div>' + (users.length ? users.map(function(u) {
+        var lim = u.limit ? 'limit ' + Number(u.limit.used).toLocaleString('id-ID') + '/' + Number(u.limit.total).toLocaleString('id-ID') + ' request • sisa ' + Number(u.limit.remaining).toLocaleString('id-ID') : 'akun tidak ditemukan';
+        return '<div class="hist-item"><b>' + escapeHtml(u.username) + '</b> • ' + analyticsNumber(u.r) + ' request • ' + analyticsNumber(u.q) + ' limit terpakai • keluar ' + analyticsBytes(u.b) + ' • masuk ' + analyticsBytes(u.bi) + '<br><span style="color:var(--text-2);">' + lim + '</span></div>';
+      }).join('') : '<p style="font-size:11px; color:var(--text-2); font-style:italic;">Belum ada request user pada periode ini</p>');
+    }
+    note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • hanya request API user (heartbeat online & polling analitik tidak dihitung) • otomatis tiap 30 detik';
   } catch (e) {
     if (seq !== analyticsSeq) return;
     list.innerHTML = '';
@@ -4005,7 +4126,7 @@ function applySession(data) {
   document.getElementById('drawer-logout-btn').classList.remove('hide');
   document.getElementById('profile-uname').innerText = data.username;
   document.getElementById('profile-role').innerText = data.isAdmin ? 'Admin' : (data.isVip ? 'VIP Member' : 'Standard');
-  document.getElementById('profile-quota').innerText = data.isAdmin || data.isVip ? 'Unlimited' : (BASE_QUOTA + (data.bonusQuota || 0) - data.usedQuota);
+  document.getElementById('profile-quota').innerText = (Math.max(0, (data.totalQuota || BASE_QUOTA) - (data.usedQuota || 0)) * 10).toLocaleString('id-ID') + ' request';
   updateQuotaDisplay(data);
   checkVipStatus(data);
   loadUserAnnouncements();
@@ -4437,7 +4558,7 @@ function applyVipSessionUpdate(s) {
   isVipUser = !!s.isVip;
   var dr = document.getElementById('drawer-role'); if (dr) dr.innerText = 'VIP Member';
   var pr = document.getElementById('profile-role'); if (pr) pr.innerText = 'VIP Member';
-  var pq = document.getElementById('profile-quota'); if (pq) pq.innerText = 'Unlimited';
+  var pq = document.getElementById('profile-quota'); if (pq) pq.innerText = (Math.max(0, (s.totalQuota || BASE_QUOTA) - (s.usedQuota || 0)) * 10).toLocaleString('id-ID') + ' request';
   try { checkVipStatus(s); } catch (e) {}
   try { updateQuotaDisplay(s); } catch (e) {}
 }
@@ -4747,7 +4868,6 @@ function updateResetTimerDisplay(data) {
   const remain = Math.max(0, total - used) * 10;
   const el = document.getElementById('reset-timer-display');
   if (!el) return;
-  if (data.isAdmin) { el.innerText = 'Admin'; el.style.color = 'var(--accent)'; return; }
   el.innerText = remain.toLocaleString('id-ID') + ' request';
   el.style.color = remain > 0 ? 'white' : 'var(--err)';
 }
@@ -4842,11 +4962,8 @@ function blobToBase64(blob) {
 }
 
 function updateQuotaDisplay(data) {
-  if (data.isAdmin) document.getElementById('quota-display').innerText = '∞';
-  else {
-    const total = data.totalQuota || BASE_QUOTA + (data.bonusQuota || 0);
-    document.getElementById('quota-display').innerText = ((data.usedQuota || 0) * 10).toLocaleString('id-ID') + '/' + (total * 10).toLocaleString('id-ID') + ' request';
-  }
+  const total = data.totalQuota || BASE_QUOTA + (data.bonusQuota || 0);
+  document.getElementById('quota-display').innerText = ((data.usedQuota || 0) * 10).toLocaleString('id-ID') + '/' + (total * 10).toLocaleString('id-ID') + ' request';
 }
 function checkVipStatus(data) {
   const banner = document.getElementById('vip-status-banner');
@@ -4883,7 +5000,7 @@ async function loadAdminVipList() {
     const data = await res.json();
     const container = document.getElementById('admin-vip-list');
     if (data.success && Object.keys(data.vipUsers).length > 0) {
-      container.innerHTML = Object.entries(data.vipUsers).map(([uname, val]) => '<div style="display:flex; justify-content:space-between; align-items:center; padding:7px 9px; background:var(--bg-0); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div><span style="color:var(--warn); font-weight:700;">' + uname + '</span><span style="color:var(--text-2); display:block; font-size:9px;">Exp: ' + new Date(val.vipUntil).toLocaleDateString('id-ID') + '</span></div><button onclick="handleRemoveVip(\\'' + uname + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">Hapus</button></div>').join('');
+      container.innerHTML = Object.entries(data.vipUsers).map(([uname, val]) => '<div style="display:flex; justify-content:space-between; align-items:center; padding:7px 9px; background:var(--bg-0); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div><span style="color:var(--warn); font-weight:700;">' + uname + '</span><span style="color:var(--text-2); display:block; font-size:9px;">Limit: ' + Number(val.requestUsed || 0).toLocaleString('id-ID') + '/' + Number(val.requestLimit || 0).toLocaleString('id-ID') + ' request • sisa ' + Number(val.requestRemaining || 0).toLocaleString('id-ID') + '</span></div><button onclick="handleRemoveVip(\\'' + uname + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">Hapus</button></div>').join('');
     } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Tidak ada</p>';
   } catch(e) {}
 }
@@ -4927,8 +5044,8 @@ async function loadVipAccounts() {
     if (data.success && Object.keys(data.vipAccounts).length > 0) {
       const now = Date.now();
       container.innerHTML = Object.entries(data.vipAccounts).map(([uname, val]) => {
-        const isActive = Number(val.requestLimit || 0) > 0;
-        return '<div style="padding:9px 11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(uname) + '</div><div class="mono" style="font-size:10px; color:var(--text-2);">Pwd: ' + escapeHtml(val.password) + '</div><div class="mono" style="font-size:10px;color:var(--warn);">' + Number(val.requestLimit || 0).toLocaleString('id-ID') + ' request</div></div><span class="badge ' + (isActive ? 'badge-ok' : 'badge-err') + '">' + (isActive ? Number(val.requestLimit).toLocaleString('id-ID') + ' REQUEST' : 'HABIS') + '</span></div><div style="display:flex; justify-content:space-between; align-items:center; font-size:10px;"><span style="color:var(--warn);">⭐ s/d ' + new Date(val.vipUntil).toLocaleDateString('id-ID') + '</span><div style="display:flex; gap:3px;"><button onclick="copyVipCredentials(\\'' + escapeHtml(uname) + '\\', \\'' + escapeHtml(val.password) + '\\')" class="btn btn-ghost btn-xs">📋</button><button onclick="deleteVipAccount(\\'' + escapeHtml(uname) + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">🗑</button></div></div></div>';
+        const isActive = !!val.isActive;
+        return '<div style="padding:9px 11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(uname) + '</div><div class="mono" style="font-size:10px; color:var(--text-2);">Pwd: ' + escapeHtml(val.password) + '</div><div class="mono" style="font-size:10px;color:var(--warn);">' + Number(val.requestLimit || 0).toLocaleString('id-ID') + ' request</div></div><span class="badge ' + (isActive ? 'badge-ok' : 'badge-err') + '">' + (isActive ? Number(val.requestRemaining || 0).toLocaleString('id-ID') + ' SISA' : 'HABIS') + '</span></div><div style="display:flex; justify-content:space-between; align-items:center; font-size:10px;"><span style="color:var(--warn);">⭐ Terpakai ' + Number(val.requestUsed || 0).toLocaleString('id-ID') + '/' + Number(val.requestLimit || 0).toLocaleString('id-ID') + ' request</span><div style="display:flex; gap:3px;"><button onclick="copyVipCredentials(\\'' + escapeHtml(uname) + '\\', \\'' + escapeHtml(val.password) + '\\')" class="btn btn-ghost btn-xs">📋</button><button onclick="deleteVipAccount(\\'' + escapeHtml(uname) + '\\')" class="btn btn-ghost btn-xs" style="color:var(--err);">🗑</button></div></div></div>';
       }).join('');
     } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Belum ada</p>';
   } catch(e) {}
@@ -4961,7 +5078,7 @@ async function loadAllUsers() {
     document.getElementById('stat-total').innerText = data.stats.total;
     document.getElementById('stat-admins').innerText = data.stats.admins;
     document.getElementById('stat-vips').innerText = data.stats.vips;
-    document.getElementById('stat-reset').innerText = data.stats.resetDue;
+    document.getElementById('stat-reset').innerText = data.stats.exhausted || 0;
     renderUserList();
     showToast('Loaded ' + data.stats.total + ' user', 'success');
   } catch (e) { container.innerHTML = '<p style="font-size:11px; color:var(--err); text-align:center; padding:8px;">Kesalahan koneksi</p>'; }
@@ -4986,7 +5103,7 @@ function renderUserList() {
     if (currentUserFilter === 'admin' && !u.isAdmin) return false;
     if (currentUserFilter === 'vip' && !u.isVip) return false;
     if (currentUserFilter === 'regular' && (u.isAdmin || u.isVip)) return false;
-    if (currentUserFilter === 'reset' && !u.isResetDue) return false;
+    if (currentUserFilter === 'empty' && !u.isExhausted) return false;
     if (search) return u.username.toLowerCase().includes(search) || (u.email && u.email.toLowerCase().includes(search));
     return true;
   });
@@ -4996,18 +5113,14 @@ function renderUserList() {
     let badgeClass = 'badge-muted', badgeText = '👤 User', borderColor = 'var(--line-2)';
     if (u.isAdmin) { badgeClass = 'badge-warn'; badgeText = '👑 Admin'; borderColor = 'rgba(251,191,36,0.4)'; }
     else if (u.isVip) { badgeClass = 'badge-accent'; badgeText = '⭐ VIP'; borderColor = 'rgba(139,124,246,0.45)'; }
-    let quotaText = '', quotaColor = 'var(--info)';
-    if (u.isAdmin) { quotaText = '∞ Unlimited'; quotaColor = 'var(--warn)'; }
-    else if (u.isVip) { quotaText = '⭐ Unlimited'; quotaColor = 'var(--accent)'; }
-    else { quotaText = u.usedQuota + '/' + u.totalQuota + ' (+' + u.bonusQuota + ')'; quotaColor = u.usedQuota >= u.totalQuota ? 'var(--err)' : 'var(--info)'; }
-    let resetText = '';
-    if (u.isResetDue) resetText = '🔄 Reset Tersedia';
-    else if (u.nextResetTime > now) { const msLeft = u.nextResetTime - now; resetText = '⏱ ' + Math.floor(msLeft / 3600000) + 'j ' + Math.floor((msLeft % 3600000) / 60000) + 'm'; }
-    else resetText = '✓ Baru direset';
+    var fmt = function(n) { return Number(n || 0).toLocaleString('id-ID'); };
+    let quotaText = fmt(u.usedRequests) + '/' + fmt(u.totalRequests) + ' request' + (u.bonusRequests > 0 ? ' (+' + fmt(u.bonusRequests) + ' bonus)' : '');
+    let quotaColor = u.isAdmin ? 'var(--warn)' : (u.isVip ? 'var(--accent)' : 'var(--info)');
+    if (u.isExhausted) quotaColor = 'var(--err)';
+    let resetText = u.isExhausted ? '⚠️ Habis' : fmt(u.remainingRequests) + ' request';
     let vipText = '';
-    if (u.isVip && u.vipUntil) vipText = '⭐ VIP s/d ' + new Date(u.vipUntil).toLocaleDateString('id-ID');
     const safeUser = u.username.replace(/'/g, "\\\\'");
-    return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid ' + borderColor + '; border-radius:7px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><span class="mono" style="font-weight:700; color:var(--text-0); font-size:11.5px;">' + escapeHtml(u.username) + '</span><span class="badge ' + badgeClass + '" style="font-size:9px;">' + badgeText + '</span></div><div style="font-size:9.5px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px;">📧 ' + escapeHtml(u.email) + '</div></div></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; font-size:9.5px;"><div style="padding:5px; background:var(--info-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Limit Request</div><div class="mono" style="color:' + quotaColor + '; font-weight:700;">' + quotaText + '</div></div><div style="padding:5px; background:var(--accent-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Reset</div><div class="mono" style="color:var(--accent); font-weight:700;">' + resetText + '</div></div></div>' + (vipText ? '<div style="font-size:9.5px; color:var(--warn); margin-top:5px; font-weight:600;">' + vipText + '</div>' : '') + (u.activatedEmails && u.activatedEmails.length > 0 ? '<details style="margin-top:5px;"><summary style="font-size:9.5px; color:var(--info); cursor:pointer;">📨 ' + u.activatedEmails.length + ' email</summary><div style="margin-top:3px; padding-left:6px;">' + u.activatedEmails.slice(0, 10).map(e => '<div class="mono" style="font-size:9px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ' + escapeHtml(e) + '</div>').join('') + (u.activatedEmails.length > 10 ? '<div style="font-size:9px; color:var(--text-2); font-style:italic;">... +' + (u.activatedEmails.length - 10) + '</div>' : '') + '</div></details>' : '') + '<div style="display:flex; gap:4px; margin-top:6px; padding-top:6px; border-top:1px solid var(--line);"><button onclick="quickSetVip(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">⭐ VIP</button><button onclick="copyUsername(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">📋 Copy</button>' + (u.isAdmin && u.username === loggedInUsername ? '' : '<button onclick="deleteUserAccount(\\'' + safeUser + '\\', ' + (u.isAdmin ? 'true' : 'false') + ')" class="btn btn-ghost btn-xs" style="flex:1; color:var(--err);">🗑 Hapus</button>') + '</div></div>';
+    return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid ' + borderColor + '; border-radius:7px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><span class="mono" style="font-weight:700; color:var(--text-0); font-size:11.5px;">' + escapeHtml(u.username) + '</span><span class="badge ' + badgeClass + '" style="font-size:9px;">' + badgeText + '</span></div><div style="font-size:9.5px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px;">📧 ' + escapeHtml(u.email) + '</div></div></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; font-size:9.5px;"><div style="padding:5px; background:var(--info-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Limit Request</div><div class="mono" style="color:' + quotaColor + '; font-weight:700;">' + quotaText + '</div></div><div style="padding:5px; background:var(--accent-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Sisa Request</div><div class="mono" style="color:var(--accent); font-weight:700;">' + resetText + '</div></div></div>' + (vipText ? '<div style="font-size:9.5px; color:var(--warn); margin-top:5px; font-weight:600;">' + vipText + '</div>' : '') + (u.activatedEmails && u.activatedEmails.length > 0 ? '<details style="margin-top:5px;"><summary style="font-size:9.5px; color:var(--info); cursor:pointer;">📨 ' + u.activatedEmails.length + ' email</summary><div style="margin-top:3px; padding-left:6px;">' + u.activatedEmails.slice(0, 10).map(e => '<div class="mono" style="font-size:9px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ' + escapeHtml(e) + '</div>').join('') + (u.activatedEmails.length > 10 ? '<div style="font-size:9px; color:var(--text-2); font-style:italic;">... +' + (u.activatedEmails.length - 10) + '</div>' : '') + '</div></details>' : '') + '<div style="display:flex; gap:4px; margin-top:6px; padding-top:6px; border-top:1px solid var(--line);"><button onclick="quickSetVip(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">⭐ VIP</button><button onclick="copyUsername(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">📋 Copy</button>' + (u.isAdmin && u.username === loggedInUsername ? '' : '<button onclick="deleteUserAccount(\\'' + safeUser + '\\', ' + (u.isAdmin ? 'true' : 'false') + ')" class="btn btn-ghost btn-xs" style="flex:1; color:var(--err);">🗑 Hapus</button>') + '</div></div>';
   }).join('');
 }
 
@@ -5469,7 +5582,13 @@ function readBody(req) {
       if (size > 50 * 1024 * 1024) { reject(new Error('Payload too large')); req.destroy(); }
       body += chunk;
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => {
+      req.analyticsBodyBytes = size;
+      if (size < 65536 && body.charAt(0) === '{') {
+        try { const p = JSON.parse(body); req.analyticsUser = p.username || p.adminUsername || p.currentUsername || ''; } catch (e) {}
+      }
+      resolve(body);
+    });
     req.on('error', reject);
   });
 }
@@ -5703,7 +5822,7 @@ const server = http.createServer(async (req, res) => {
       const isVipActive = false;
       const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
       const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Unlimited', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
       if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Limit request habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
       jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
 
@@ -5738,6 +5857,7 @@ const server = http.createServer(async (req, res) => {
         if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
         if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
         await saveUserToDb(cleanUser, userObj);
+        analyticsQuota(cleanUser, 10);
       }
 
       let upResult;
@@ -5774,7 +5894,7 @@ const server = http.createServer(async (req, res) => {
       const isVipActive = false;
       const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
       const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Unlimited', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
       if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Limit request habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
       jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
 
@@ -5804,6 +5924,7 @@ const server = http.createServer(async (req, res) => {
           if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
           if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
           await saveUserToDb(cleanUser, userObj);
+          analyticsQuota(cleanUser, 10);
         }
 
         let entry;
@@ -6303,7 +6424,8 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
       for (const [id, acc] of Object.entries(vipAccounts)) {
         const userData = await getUserFromDb(acc.username);
-        enriched[id] = { ...acc, isActive: userData && userData.vipUntil > now, currentVipUntil: userData ? (userData.vipUntil || 0) : 0, exists: !!userData };
+        const s = userData ? userRequestStats(userData) : null;
+        enriched[id] = { ...acc, requestLimit: s ? s.totalRequests : 0, requestUsed: s ? s.usedRequests : 0, requestRemaining: s ? s.remainingRequests : 0, isActive: !!s && s.remainingRequests > 0, exists: !!userData };
       }
       jsonResponse(res, 200, { success: true, vipAccounts: enriched });
 
@@ -6391,13 +6513,12 @@ const server = http.createServer(async (req, res) => {
         const isVip = !!(udata.isVipAccount && (udata.activatedEmails ? udata.activatedEmails.length : 0) < ((udata.baseQuota || BASE_QUOTA) + (udata.bonusQuota || 0)));
         const usedQuota = udata.activatedEmails ? udata.activatedEmails.length : 0;
         const bonusQuota = udata.bonusQuota || 0;
-        const lastReset = udata.lastResetTime || 0;
-        const nextReset = lastReset + twentyFourHours;
-        const isResetDue = false;
-        return { username: uname, email: udata.email || '-', isAdmin: !!udata.isAdmin, isVip: !!isVip, vipUntil: udata.vipUntil || 0, usedQuota, bonusQuota, totalQuota: (udata.baseQuota || BASE_QUOTA) + bonusQuota, lastResetTime: lastReset, nextResetTime: nextReset, isResetDue, activatedEmails: udata.activatedEmails || [], isVipAccount: !!udata.isVipAccount };
+        const s = userRequestStats(udata);
+        const isExhausted = !udata.isAdmin && s.remainingRequests <= 0;
+        return { username: uname, email: udata.email || '-', isAdmin: !!udata.isAdmin, isVip: !!isVip, vipUntil: udata.vipUntil || 0, usedQuota, bonusQuota, totalQuota: (udata.baseQuota || BASE_QUOTA) + bonusQuota, usedRequests: s.usedRequests, totalRequests: s.totalRequests, remainingRequests: s.remainingRequests, bonusRequests: s.bonusRequests, isExhausted, isResetDue: false, activatedEmails: udata.activatedEmails || [], isVipAccount: !!udata.isVipAccount };
       });
       userList.sort((a, b) => { if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1; if (a.isVip !== b.isVip) return a.isVip ? -1 : 1; return a.username.localeCompare(b.username); });
-      const stats = { total: userList.length, admins: userList.filter(u => u.isAdmin).length, vips: userList.filter(u => u.isVip).length, regulars: userList.filter(u => !u.isAdmin && !u.isVip).length, resetDue: userList.filter(u => u.isResetDue).length };
+      const stats = { total: userList.length, admins: userList.filter(u => u.isAdmin).length, vips: userList.filter(u => u.isVip).length, regulars: userList.filter(u => !u.isAdmin && !u.isVip).length, resetDue: 0, exhausted: userList.filter(u => u.isExhausted).length };
       jsonResponse(res, 200, { success: true, users: userList, stats });
 
     } else if (parsedUrl.pathname === '/api/user/username' && req.method === 'PUT') {
@@ -6460,7 +6581,7 @@ const server = http.createServer(async (req, res) => {
       const vipUsers = {};
       const now = Date.now();
       for (let [uname, udata] of Object.entries(allUsers)) {
-        if (udata.isVipAccount) vipUsers[uname] = { requestLimit: Number(udata.requestLimit || (udata.baseQuota || BASE_QUOTA) * 10), requestUsed: (udata.activatedEmails ? udata.activatedEmails.length : 0) * 10 };
+        if (udata.isVipAccount) { const s = userRequestStats(udata); vipUsers[uname] = { requestLimit: s.totalRequests, requestUsed: s.usedRequests, requestRemaining: s.remainingRequests }; }
       }
       jsonResponse(res, 200, { success: true, vipUsers });
 
@@ -6646,6 +6767,7 @@ const server = http.createServer(async (req, res) => {
         if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
         if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
         await saveUserToDb(cleanUser, userObj);
+        analyticsQuota(cleanUser, 10);
       }
       try {
         const result = await am.magiclink(email);
@@ -6677,6 +6799,7 @@ const server = http.createServer(async (req, res) => {
         userObj.activatedEmails.push(quotaEntry);
         if (userObj.activatedEmails.length >= maxAllowed) userObj.requestExhaustedAt = Date.now();
         await saveUserToDb(cleanUser, userObj);
+        analyticsQuota(cleanUser, 10);
       }
       try {
         const result = await am.verif(email, verifyUrl);
