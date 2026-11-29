@@ -2079,6 +2079,14 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="apiDeleteKey()" class="btn btn-ghost">Hapus Key</button>
         </div>
       </div>
+      <div class="card" style="display:flex; flex-direction:column; gap:9px;">
+        <div class="section-head">Tes API</div>
+        <div style="font-size:11px; color:var(--text-2);">Kirim request sungguhan ke endpoint untuk memeriksa apakah API key diterima dan layanan merespons. Tes ini menjalankan fitur yang dipilih dan dapat memakai limit request.</div>
+        <label for="api-test-endpoint" style="font-size:11px; font-weight:700;">Endpoint API (beserta parameter)</label>
+        <input id="api-test-endpoint" class="input" type="text" value="/api/tempmail/sendinbox?inbox=EMAIL_ANDA" placeholder="/api/tempmail/sendinbox?inbox=..." autocomplete="off">
+        <button id="api-test-btn" onclick="apiTestEndpoint()" class="btn">🔎 Tes API Sekarang</button>
+        <div id="api-test-result" class="mono" style="display:none; white-space:pre-wrap; word-break:break-word; font-size:11px; padding:10px; border-radius:8px; background:var(--bg-2,rgba(127,127,127,.08));"></div>
+      </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
         <div class="stat"><div><div class="stat-label">Total Request</div><div id="api-total" class="stat-value">0</div></div></div>
         <div class="stat"><div><div class="stat-label">Limit Request Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
@@ -3442,6 +3450,56 @@ function apiRender(data) {
   document.getElementById('api-logs').innerHTML = logs.length ? logs.map(function(l) {
     return '<div class="hist-item">' + escapeHtml(new Date(l.at).toLocaleString('id-ID')) + ' • ' + escapeHtml(l.service) + ' • ' + Number(l.code) + '</div>';
   }).join('') : '<p style="color:var(--text-2); text-align:center;">Belum ada request</p>';
+}
+
+async function apiTestEndpoint() {
+  var input = document.getElementById('api-test-endpoint');
+  var result = document.getElementById('api-test-result');
+  var button = document.getElementById('api-test-btn');
+  var endpoint = String(input && input.value || '').trim();
+  if (!endpoint) return showToast('Masukkan endpoint API yang ingin dites.', 'error');
+  if (!apiPlainKey) {
+    try { apiPlainKey = localStorage.getItem(apiStoreName()) || ''; } catch (e) {}
+  }
+  if (!apiPlainKey) return showToast('API key belum tersedia. Buat API key terlebih dahulu.', 'error');
+  if (!endpoint.startsWith('/api/') || endpoint.startsWith('//')) {
+    return showToast('Gunakan path endpoint lokal yang diawali /api/.', 'error');
+  }
+  var target;
+  try {
+    target = new URL(endpoint, location.origin);
+    if (target.origin !== location.origin) throw new Error('Origin tidak diizinkan');
+  } catch (e) { return showToast('Endpoint tidak valid.', 'error'); }
+  result.style.display = 'block';
+  result.style.color = 'var(--text-2)';
+  result.textContent = '⏳ Menghubungi endpoint API...';
+  button.disabled = true;
+  button.textContent = 'Menguji...';
+  var started = Date.now();
+  try {
+    var response = await fetch(target.pathname + target.search, {
+      method: 'GET',
+      headers: { 'X-apikey': apiPlainKey, 'Accept': 'application/json' },
+      cache: 'no-store'
+    });
+    var raw = await response.text();
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { parsed = raw; }
+    var elapsed = Date.now() - started;
+    var apiSuccess = response.ok && parsed && typeof parsed === 'object' && parsed.status === true;
+    result.style.color = apiSuccess ? 'var(--success, #16a34a)' : 'var(--danger, #dc2626)';
+    result.textContent = (apiSuccess ? '✅ API BERHASIL' : '❌ API GAGAL / PERLU DIPERIKSA') +
+      '\\nHTTP: ' + response.status + ' ' + response.statusText +
+      '\\nWaktu respons: ' + elapsed + ' ms' +
+      '\\nHasil: ' + (typeof parsed === 'string' ? parsed.slice(0, 4000) : JSON.stringify(parsed, null, 2).slice(0, 4000));
+    apiRefresh();
+  } catch (e) {
+    result.style.color = 'var(--danger, #dc2626)';
+    result.textContent = '❌ Tidak dapat terhubung ke endpoint API.\\n' + (e.message || 'Kesalahan jaringan');
+  } finally {
+    button.disabled = false;
+    button.textContent = '🔎 Tes API Sekarang';
+  }
 }
 
 function apiRenderDocs() {
