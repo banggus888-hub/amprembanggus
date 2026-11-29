@@ -878,10 +878,10 @@ async function refillQuotaIfNeeded(username, quotaEntry) {
 }
 
 // ==========================================
-// TEMP MAIL (temp-mail.app) — memakai kuota yang sama dengan fitur lain
+// TEMP MAIL (temp-mail.app) — memakai limit request yang sama dengan fitur lain
 // ==========================================
-// - Generate email baru  : -1 kuota (dikembalikan otomatis jika gagal)
-// - Lihat inbox / riwayat: gratis (tidak memakai kuota)
+// - Generate email baru  : -1 limit request (dikembalikan otomatis jika gagal)
+// - Lihat inbox / riwayat: gratis (tidak memakai limit request)
 // - Setiap user punya sesi temp-mail sendiri (visitorId + cookie terpisah)
 // - Riwayat email + pesan terakhir disimpan di Firebase: tempmail/{username}/...
 const TEMPMAIL_BASE = 'https://temp-mail.app';
@@ -1155,12 +1155,12 @@ const am = {
 // ==========================================
 // - Satu key aktif per akun. Membuat key baru otomatis mematikan key lama.
 // - Database hanya menyimpan hash key: apiKeys/{hash} = { username, statistik }
-// - Kuota API = kuota akun (sama dengan fitur web). Gagal = kuota dikembalikan.
+// - Limit Request API = limit request akun (sama dengan fitur web). Gagal = limit request dikembalikan.
 const API_CREATOR = 'Banggus';
 const API_KEY_PREFIX = 'bgs_';
 const apiUserQueues = new Map();
 
-// Antrean per user supaya request bersamaan tidak bisa menembus kuota
+// Antrean per user supaya request bersamaan tidak bisa menembus limit request
 function apiWithLock(username, task) {
   const prev = apiUserQueues.get(username) || Promise.resolve();
   const next = prev.then(task, task);
@@ -1379,7 +1379,7 @@ async function handleApiRequest(req, res, parsedUrl, serverStatus) {
     } catch (e) {
       code = e.status || 502;
       if (!e.status) console.error('[API] ' + parsedUrl.pathname + ':', e.message);
-      body = { status: false, message: e.status ? e.message : 'Layanan gagal diproses. Kuota tidak terpakai.' };
+      body = { status: false, message: e.status ? e.message : 'Layanan gagal diproses. Limit Request tidak terpakai.' };
     }
 
     record.totalRequests = (record.totalRequests || 0) + 1;
@@ -1936,7 +1936,7 @@ const htmlTemplate = `<!DOCTYPE html>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--err)" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           </div>
           <div style="flex:1;">
-            <div style="font-size:12px; font-weight:800; color:var(--err);">Kuota habis</div>
+            <div style="font-size:12px; font-weight:800; color:var(--err);">Limit Request habis</div>
             <div style="font-size:10.5px; color:var(--text-1);">Reset otomatis dalam:</div>
           </div>
         </div>
@@ -1947,7 +1947,7 @@ const htmlTemplate = `<!DOCTYPE html>
         </div>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat"><div><div class="stat-label">Kuota</div><div id="quota-display" class="stat-value">0/2</div></div>
+        <div class="stat"><div><div class="stat-label">Limit Request</div><div id="quota-display" class="stat-value">0/2</div></div>
           <div style="width:30px; height:30px; border-radius:8px; background:var(--accent-soft); display:flex; align-items:center; justify-content:center;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.5"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
         </div>
         <div class="stat"><div><div class="stat-label">Reset</div><div id="reset-timer-display" class="stat-value">24 Jam</div></div>
@@ -2003,12 +2003,12 @@ const htmlTemplate = `<!DOCTYPE html>
         <span class="badge badge-ok"><span class="online-dot"></span>Ready</span>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat" style="border-color:rgba(16,185,129,0.3);"><div><div class="stat-label">Kuota</div><div id="tm-quota-display" class="stat-value">0</div></div></div>
+        <div class="stat" style="border-color:rgba(16,185,129,0.3);"><div><div class="stat-label">Limit Request</div><div id="tm-quota-display" class="stat-value">0</div></div></div>
         <div class="stat" style="border-color:rgba(16,185,129,0.3);"><div><div class="stat-label">Reset</div><div id="tm-reset-display" class="stat-value">24 Jam</div></div></div>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info); display:flex; gap:6px; align-items:flex-start;">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Quota sama</strong> dengan semua fitur — setiap email baru = -1 quota. Jika gagal, kuota otomatis dikembalikan. Melihat inbox &amp; riwayat gratis.</span>
+        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap email baru = -1 limit request. Jika gagal, limit request otomatis dikembalikan. Melihat inbox &amp; riwayat gratis.</span>
       </div>
       <div class="card" style="border-color:rgba(16,185,129,0.3); display:flex; flex-direction:column; gap:10px;">
         <div class="section-head" style="color:#6ee7b7;">Email</div>
@@ -2081,7 +2081,7 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
         <div class="stat"><div><div class="stat-label">Total Request</div><div id="api-total" class="stat-value">0</div></div></div>
-        <div class="stat"><div><div class="stat-label">Kuota Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
+        <div class="stat"><div><div class="stat-label">Limit Request Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
         <div class="stat"><div><div class="stat-label">Berhasil</div><div id="api-success" class="stat-value">0</div></div></div>
         <div class="stat"><div><div class="stat-label">Gagal</div><div id="api-failed" class="stat-value">0</div></div></div>
       </div>
@@ -2104,12 +2104,12 @@ const htmlTemplate = `<!DOCTYPE html>
         <span class="badge badge-ok"><span class="online-dot"></span>Ready</span>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Kuota</div><div id="hd-quota-display" class="stat-value">0</div></div></div>
+        <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Limit Request</div><div id="hd-quota-display" class="stat-value">0</div></div></div>
         <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Reset</div><div id="hd-reset-display" class="stat-value">24 Jam</div></div></div>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info); display:flex; gap:6px; align-items:flex-start;">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Quota sama</strong> dengan semua fitur — setiap generate HD = -1 quota. Jika gagal, kuota otomatis dikembalikan.</span>
+        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap generate HD = -1 limit request. Jika gagal, limit request otomatis dikembalikan.</span>
       </div>
       <div class="card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:#67e8f9;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Upload Foto</div>
@@ -2171,7 +2171,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="font-size:12px; font-weight:800; color:var(--warn); margin-bottom:9px;">✦ Keuntungan VIP</div>
         <div style="display:flex; flex-direction:column; gap:5px; font-size:11.5px; color:var(--text-1);">
           <div>✦ Generate AM premium terus menerus</div>
-          <div>✦ Kuota unlimited</div>
+          <div>✦ Limit Request unlimited</div>
           <div>✦ Badge VIP eksklusif</div>
         </div>
       </div>
@@ -2289,7 +2289,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="stat"><div><div class="stat-label">Username</div><div id="profile-uname" class="mono" style="font-size:13px; font-weight:700; margin-top:2px;">-</div></div></div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
           <div class="stat"><div><div class="stat-label">Tipe</div><div id="profile-role" style="font-size:12px; font-weight:700; color:var(--accent); margin-top:2px;">Standard</div></div></div>
-          <div class="stat"><div><div class="stat-label">Kuota</div><div id="profile-quota" class="mono" style="font-size:12px; font-weight:700; color:var(--info); margin-top:2px;">0</div></div></div>
+          <div class="stat"><div><div class="stat-label">Limit Request</div><div id="profile-quota" class="mono" style="font-size:12px; font-weight:700; color:var(--info); margin-top:2px;">0</div></div></div>
         </div>
       </div>
       <div class="divider"></div>
@@ -2449,7 +2449,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="section-head" style="color:var(--warn);">Generate Redeem</div>
         <input type="text" id="gen-code" placeholder="NAMA-KODE" class="inp mono" style="margin-bottom:7px; text-transform:uppercase; font-weight:700;">
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-bottom:7px;">
-          <input type="number" id="gen-quota-per-user" placeholder="Kuota/user" class="inp" min="1">
+          <input type="number" id="gen-quota-per-user" placeholder="Limit Request/user" class="inp" min="1">
           <input type="number" id="gen-max-claims" placeholder="Max klaim" class="inp" min="1">
         </div>
         <button onclick="handleCreateRedeem()" class="btn btn-sm" style="width:100%;">Generate Kode</button>
@@ -3173,7 +3173,7 @@ async function handleGenerateHd() {
     const quotaRes = await fetch('/api/hd/check-quota?username=' + encodeURIComponent(loggedInUsername));
     const quotaData = await quotaRes.json();
     if (!quotaData.success) throw new Error(quotaData.message || 'Gagal cek');
-    if (!quotaData.allowed) throw new Error(quotaData.message || 'Quota habis!');
+    if (!quotaData.allowed) throw new Error(quotaData.message || 'Limit request habis!');
     statusText.innerText = 'Meng-HD-kan foto...'; logText.innerText = 'Uploading & upscaling...';
     const genRes = await fetch('/api/hd/upscale', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: loggedInUsername, image: hdSelectedDataUrl, fileName: hdSelectedFileName }) });
     const genData = await genRes.json();
@@ -3192,7 +3192,7 @@ async function handleGenerateHd() {
       else showToast('Foto HD berhasil!', 'success');
       setTimeout(() => loadingEl.classList.add('hide'), 1500);
     } else {
-      if (genData.refilled) showToast(genData.message || 'Gagal! Kuota dikembalikan.', 'error', 4000);
+      if (genData.refilled) showToast(genData.message || 'Gagal! Limit Request dikembalikan.', 'error', 4000);
       else showToast(genData.message || 'Gagal', 'error');
       if (genData.quotaInfo) { updateQuotaDisplay(genData.quotaInfo); updateHdQuotaDisplay(); }
       else loadVerifiedEmails(true);
@@ -3208,7 +3208,7 @@ async function handleGenerateHd() {
   }
 }
 
-// ====== TEMP MAIL (kuota sama dengan fitur lain) ======
+// ====== TEMP MAIL (limit request sama dengan fitur lain) ======
 let tmCurrentId = '';
 let tmViewingId = '';
 let tmViewingIsCurrent = false;
@@ -3357,7 +3357,7 @@ async function tmGenerate() {
   if (!loggedInUsername) return showToast('Login dulu!', 'error');
   if (tmBusy) return;
   if (!guardServerOnline('Temp Mail')) return;
-  if (tmCurrentId && !confirm('Buat email baru? Memakai 1 kuota. Email lama tetap ada di riwayat (pesan yang sudah termuat), tapi inbox barunya tidak dipantau lagi.')) return;
+  if (tmCurrentId && !confirm('Buat email baru? Memakai 1 limit request. Email lama tetap ada di riwayat (pesan yang sudah termuat), tapi inbox barunya tidak dipantau lagi.')) return;
   tmBusy = true;
   var btn = document.getElementById('tm-btn-generate');
   var btnText = document.getElementById('tm-btn-text');
@@ -3365,7 +3365,7 @@ async function tmGenerate() {
   try {
     var qRes = await fetch('/api/tempmail/check-quota?username=' + encodeURIComponent(loggedInUsername));
     var qData = await qRes.json();
-    if (!qData.allowed) { showToast('Quota habis!', 'error'); return; }
+    if (!qData.allowed) { showToast('Limit request habis!', 'error'); return; }
     var res = await fetch('/api/tempmail/generate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: loggedInUsername }) });
     var data = await res.json();
     if (data.success) {
@@ -3735,7 +3735,7 @@ function renderActiveRedeems(payload) {
       const hasClaimed = claimedRedeemCodes[code] === true;
       if (remainingClaims <= 0) return '';
       const buttonHtml = hasClaimed ? '<span class="badge badge-ok">✓ Sudah</span>' : '<button onclick="quickClaimRedeem(\\'' + escapeHtml(code) + '\\')" class="btn btn-info btn-xs">Klaim</button>';
-      return '<div style="padding:9px 11px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11.5px; font-weight:700; color:var(--info);">' + escapeHtml(code) + '</div><div style="font-size:9.5px; color:var(--text-2);">' + quotaPerUser + ' kuota • ' + remainingClaims + '/' + val.maxClaims + ' sisa</div></div>' + buttonHtml + '</div><div class="prog" style="height:4px;"><div class="prog-fill" style="width:' + Math.round((val.claimedCount / val.maxClaims) * 100) + '%; background:var(--info);"></div></div></div>';
+      return '<div style="padding:9px 11px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:8px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div class="mono" style="font-size:11.5px; font-weight:700; color:var(--info);">' + escapeHtml(code) + '</div><div style="font-size:9.5px; color:var(--text-2);">' + quotaPerUser + ' limit request • ' + remainingClaims + '/' + val.maxClaims + ' sisa</div></div>' + buttonHtml + '</div><div class="prog" style="height:4px;"><div class="prog-fill" style="width:' + Math.round((val.claimedCount / val.maxClaims) * 100) + '%; background:var(--info);"></div></div></div>';
     }).filter(Boolean).join('') || '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px;">Tidak ada</p>';
   } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Tidak ada kode aktif</p>';
 }
@@ -4661,7 +4661,7 @@ function renderUserList() {
     let vipText = '';
     if (u.isVip && u.vipUntil) vipText = '⭐ VIP s/d ' + new Date(u.vipUntil).toLocaleDateString('id-ID');
     const safeUser = u.username.replace(/'/g, "\\\\'");
-    return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid ' + borderColor + '; border-radius:7px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><span class="mono" style="font-weight:700; color:var(--text-0); font-size:11.5px;">' + escapeHtml(u.username) + '</span><span class="badge ' + badgeClass + '" style="font-size:9px;">' + badgeText + '</span></div><div style="font-size:9.5px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px;">📧 ' + escapeHtml(u.email) + '</div></div></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; font-size:9.5px;"><div style="padding:5px; background:var(--info-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Kuota</div><div class="mono" style="color:' + quotaColor + '; font-weight:700;">' + quotaText + '</div></div><div style="padding:5px; background:var(--accent-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Reset</div><div class="mono" style="color:var(--accent); font-weight:700;">' + resetText + '</div></div></div>' + (vipText ? '<div style="font-size:9.5px; color:var(--warn); margin-top:5px; font-weight:600;">' + vipText + '</div>' : '') + (u.activatedEmails && u.activatedEmails.length > 0 ? '<details style="margin-top:5px;"><summary style="font-size:9.5px; color:var(--info); cursor:pointer;">📨 ' + u.activatedEmails.length + ' email</summary><div style="margin-top:3px; padding-left:6px;">' + u.activatedEmails.slice(0, 10).map(e => '<div class="mono" style="font-size:9px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ' + escapeHtml(e) + '</div>').join('') + (u.activatedEmails.length > 10 ? '<div style="font-size:9px; color:var(--text-2); font-style:italic;">... +' + (u.activatedEmails.length - 10) + '</div>' : '') + '</div></details>' : '') + '<div style="display:flex; gap:4px; margin-top:6px; padding-top:6px; border-top:1px solid var(--line);"><button onclick="quickSetVip(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">⭐ VIP</button><button onclick="copyUsername(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">📋 Copy</button>' + (u.isAdmin && u.username === loggedInUsername ? '' : '<button onclick="deleteUserAccount(\\'' + safeUser + '\\', ' + (u.isAdmin ? 'true' : 'false') + ')" class="btn btn-ghost btn-xs" style="flex:1; color:var(--err);">🗑 Hapus</button>') + '</div></div>';
+    return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid ' + borderColor + '; border-radius:7px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px; margin-bottom:5px;"><div style="flex:1; min-width:0;"><div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;"><span class="mono" style="font-weight:700; color:var(--text-0); font-size:11.5px;">' + escapeHtml(u.username) + '</span><span class="badge ' + badgeClass + '" style="font-size:9px;">' + badgeText + '</span></div><div style="font-size:9.5px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:1px;">📧 ' + escapeHtml(u.email) + '</div></div></div><div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; font-size:9.5px;"><div style="padding:5px; background:var(--info-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Limit Request</div><div class="mono" style="color:' + quotaColor + '; font-weight:700;">' + quotaText + '</div></div><div style="padding:5px; background:var(--accent-soft); border-radius:5px;"><div style="color:var(--text-2); font-size:8px; text-transform:uppercase; font-weight:700;">Reset</div><div class="mono" style="color:var(--accent); font-weight:700;">' + resetText + '</div></div></div>' + (vipText ? '<div style="font-size:9.5px; color:var(--warn); margin-top:5px; font-weight:600;">' + vipText + '</div>' : '') + (u.activatedEmails && u.activatedEmails.length > 0 ? '<details style="margin-top:5px;"><summary style="font-size:9.5px; color:var(--info); cursor:pointer;">📨 ' + u.activatedEmails.length + ' email</summary><div style="margin-top:3px; padding-left:6px;">' + u.activatedEmails.slice(0, 10).map(e => '<div class="mono" style="font-size:9px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ' + escapeHtml(e) + '</div>').join('') + (u.activatedEmails.length > 10 ? '<div style="font-size:9px; color:var(--text-2); font-style:italic;">... +' + (u.activatedEmails.length - 10) + '</div>' : '') + '</div></details>' : '') + '<div style="display:flex; gap:4px; margin-top:6px; padding-top:6px; border-top:1px solid var(--line);"><button onclick="quickSetVip(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">⭐ VIP</button><button onclick="copyUsername(\\'' + safeUser + '\\')" class="btn btn-ghost btn-xs" style="flex:1;">📋 Copy</button>' + (u.isAdmin && u.username === loggedInUsername ? '' : '<button onclick="deleteUserAccount(\\'' + safeUser + '\\', ' + (u.isAdmin ? 'true' : 'false') + ')" class="btn btn-ghost btn-xs" style="flex:1; color:var(--err);">🗑 Hapus</button>') + '</div></div>';
   }).join('');
 }
 
@@ -5024,7 +5024,7 @@ async function handleSendEmail() {
       sendText.innerText = 'Kirim Magic Link';
       currentResultText = 'Error: ' + data.message;
       resultText.innerText = currentResultText;
-      if (data.refilled) showToast(data.message || 'Gagal! Kuota dikembalikan.', 'error', 4000);
+      if (data.refilled) showToast(data.message || 'Gagal! Limit Request dikembalikan.', 'error', 4000);
       else showToast(data.message, 'error');
       if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
       loadVerifiedEmails(true);
@@ -5357,8 +5357,8 @@ const server = http.createServer(async (req, res) => {
       const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
       const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
       if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Unlimited', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Quota habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      jsonResponse(res, 200, { success: true, allowed: true, message: 'Quota tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Limit request habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
 
     } else if (parsedUrl.pathname === '/api/hd/upscale' && req.method === 'POST') {
       const body = await readBody(req);
@@ -5382,7 +5382,7 @@ const server = http.createServer(async (req, res) => {
       const isVipActive = false;
       const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
       const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Quota habis!' });
+      if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
 
       const quotaEntry = 'hd_' + now + '_' + Math.random().toString(36).substring(2, 6);
       if (!userObj.isAdmin && !isVipActive) {
@@ -5405,7 +5405,7 @@ const server = http.createServer(async (req, res) => {
         const refreshedUser = await getUserFromDb(cleanUser);
         const refreshedUsed = refreshedUser && refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
         const errMsg = (upErr && upErr.message) ? upErr.message : String(upErr);
-        return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD gagal: ' + errMsg + '. Kuota dikembalikan.' : 'HD gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
+        return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD gagal: ' + errMsg + '. Limit Request dikembalikan.' : 'HD gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
       }
 
       const orderId = generateOrderId('HD');
@@ -5428,8 +5428,8 @@ const server = http.createServer(async (req, res) => {
       const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
       const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
       if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Unlimited', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Quota habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      jsonResponse(res, 200, { success: true, allowed: true, message: 'Quota tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Limit request habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
+      jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
 
     } else if (parsedUrl.pathname === '/api/tempmail/generate' && req.method === 'POST') {
       const body = await readBody(req);
@@ -5448,7 +5448,7 @@ const server = http.createServer(async (req, res) => {
         const isVipActive = false;
         const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
         const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-        if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Quota habis!' });
+        if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
 
         const quotaEntry = 'tempmail_' + now + '_' + Math.random().toString(36).substring(2, 6);
         if (!userObj.isAdmin && !isVipActive) {
@@ -5479,7 +5479,7 @@ const server = http.createServer(async (req, res) => {
           const refreshedUser = await getUserFromDb(cleanUser);
           const refreshedUsed = refreshedUser && refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
           const errMsg = (tmErr && tmErr.message) ? tmErr.message : String(tmErr);
-          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Temp mail gagal: ' + errMsg + '. Kuota dikembalikan.' : 'Temp mail gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
+          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Temp mail gagal: ' + errMsg + '. Limit Request dikembalikan.' : 'Temp mail gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
         }
         tempMailTrimHistory(cleanUser);
         jsonResponse(res, 200, { success: true, orderId, email: tempMailPublicEntry(entry, entry.id), quotaInfo: { usedQuota: userObj.isAdmin || isVipActive ? usedQuota : usedQuota + 1, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
@@ -6189,7 +6189,7 @@ const server = http.createServer(async (req, res) => {
       const redeemObj = await getRedeemFromDb(code);
       if (!userObj || !redeemObj) return jsonResponse(res, 400, { success: false, message: 'User atau kode tidak valid!' });
       if (redeemObj.claimedUsers && redeemObj.claimedUsers.includes(cleanUser)) return jsonResponse(res, 400, { success: false, message: 'Anda sudah klaim kode ini!' });
-      if (redeemObj.claimedCount >= redeemObj.maxClaims) return jsonResponse(res, 400, { success: false, message: 'Kuota klaim habis!' });
+      if (redeemObj.claimedCount >= redeemObj.maxClaims) return jsonResponse(res, 400, { success: false, message: 'Limit Request klaim habis!' });
       const rewardQuota = Math.ceil(Number(redeemObj.requestLimit || redeemObj.quotaPerUser || 10) / 10);
       if (!userObj.bonusQuota) userObj.bonusQuota = 0;
       userObj.bonusQuota += rewardQuota;
@@ -6309,7 +6309,7 @@ const server = http.createServer(async (req, res) => {
         const refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
         const refreshedUser = await getUserFromDb(cleanUser);
         const refreshedUsed = refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
-        jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Generate gagal: ' + apiErr.message + '. Kuota dikembalikan.' : 'Generate gagal: ' + apiErr.message, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota: (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0) } });
+        jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Generate gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'Generate gagal: ' + apiErr.message, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota: (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0) } });
       }
 
     } else if (parsedUrl.pathname === '/api/verif' && req.method === 'POST') {
