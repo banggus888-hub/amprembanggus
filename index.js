@@ -7,7 +7,7 @@ const tls = require('tls');
 const crypto = require('crypto');
 const Go = require('@xof/fetch');
 const { initializeApp } = require('firebase/app');
-const { getDatabase, ref, get, set, child, remove } = require('firebase/database');
+const { getDatabase, ref, get, set, child, remove, update, increment } = require('firebase/database');
 
 // ====== KONFIGURASI ======
 const config = {
@@ -1423,7 +1423,9 @@ const FEATURE_ROUTES = [
   { id: 'contact', name: 'Hubungi Kami', path: '/hubungi-kami', aliases: ['/contact', '/kontak', '/hubungi'],
     api: [] },
   { id: 'admin', name: 'Panel Admin', path: '/admin', aliases: ['/panel-admin'], adminOnly: true,
-    api: ['/api/admin/*'] }
+    api: ['/api/admin/*'] },
+  { id: 'analytics', name: 'Analitik Server', path: '/analitik-server', aliases: ['/analitik', '/analytics'], adminOnly: true,
+    api: ['/api/admin/analytics'] }
 ];
 function normalizeFeaturePath(p) {
   let s = String(p || '/').toLowerCase();
@@ -1442,6 +1444,91 @@ function findFeatureByPath(p) {
 }
 function featureToJson(f) {
   return { id: f.id, name: f.name, page: f.path, aliases: f.aliases || [], adminOnly: !!f.adminOnly, api: f.api };
+}
+
+// ==========================================
+// ANALITIK SERVER (khusus admin)
+// ==========================================
+// Dikumpulkan di memori lalu disimpan ke Firebase tiap 60 detik (tidak menulis per request).
+const ANALYTICS_HOUR = 60 * 60 * 1000;
+const ANALYTICS_KEEP_MS = 15 * 24 * ANALYTICS_HOUR;
+let analyticsPending = {};
+
+function analyticsAdd(target, key, d) {
+  const t = target[key] || (target[key] = { r: 0, b: 0, v: 0, h: 0, e: 0 });
+  Object.keys(t).forEach(k => { t[k] += Number(d[k]) || 0; });
+}
+
+function analyticsTrack(req, res) {
+  const socket = req.socket;
+  const startBytes = socket.bytesWritten || 0;
+  const pathname = String(req.url || '/').split('?')[0];
+  res.on('close', () => {
+    const code = res.statusCode;
+    const isPage = req.method === 'GET' && (pathname === '/' || !!findFeatureByPath(pathname)) && (code === 200 || code === 304);
+    analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, {
+      r: 1,
+      b: Math.max(0, (socket.bytesWritten || 0) - startBytes),
+      v: isPage ? 1 : 0,
+      h: isPage && code === 304 ? 1 : 0,
+      e: code >= 500 ? 1 : 0
+    });
+  });
+}
+
+async function analyticsFlush() {
+  const batch = analyticsPending;
+  analyticsPending = {};
+  for (const [key, d] of Object.entries(batch)) {
+    try {
+      await update(ref(db, 'analytics/hourly/' + key), { r: increment(d.r), b: increment(d.b), v: increment(d.v), h: increment(d.h), e: increment(d.e) });
+    } catch (err) {
+      analyticsAdd(analyticsPending, key, d);
+      console.error('[ANALYTICS]', err.message);
+    }
+  }
+}
+setInterval(analyticsFlush, 60 * 1000).unref();
+
+async function analyticsReport(range) {
+  const hours = range === '7d' ? 168 : 24;
+  const step = range === '7d' ? 6 : 1;
+  const snap = await get(child(ref(db), 'analytics/hourly'));
+  const stored = snap.exists() ? snap.val() : {};
+  const data = {};
+  const now = Date.now();
+  for (const [key, d] of Object.entries(stored)) {
+    if (now - Number(key) > ANALYTICS_KEEP_MS) remove(ref(db, 'analytics/hourly/' + key)).catch(() => {});
+    else analyticsAdd(data, key, d);
+  }
+  for (const [key, d] of Object.entries(analyticsPending)) analyticsAdd(data, key, d);
+
+  const current = Math.floor(now / ANALYTICS_HOUR) * ANALYTICS_HOUR;
+  const collect = (offset) => {
+    const total = { r: 0, b: 0, v: 0, h: 0, e: 0 };
+    const points = [];
+    for (let i = hours - 1; i >= 0; i--) {
+      const idx = hours - 1 - i;
+      if (idx % step === 0) points.push({ t: current - (i + offset) * ANALYTICS_HOUR, r: 0, b: 0, v: 0, h: 0, e: 0 });
+      const d = data[current - (i + offset) * ANALYTICS_HOUR];
+      if (!d) continue;
+      Object.keys(total).forEach(k => { total[k] += d[k]; points[points.length - 1][k] += d[k]; });
+    }
+    return { total, points };
+  };
+  const nowPeriod = collect(0);
+  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: collect(hours).total, points: nowPeriod.points };
+}
+
+// Halaman HTML dengan ETag: browser yang masih menyimpan versi sama cukup menerima 304
+let htmlEtag = '';
+function sendHtmlPage(req, res) {
+  if (!htmlEtag) htmlEtag = '"' + crypto.createHash('sha1').update(htmlTemplate).digest('hex') + '"';
+  const headers = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300', 'ETag': htmlEtag };
+  if (String(req.headers['if-none-match'] || '').indexOf(htmlEtag) !== -1) { res.writeHead(304, headers); return res.end(); }
+  headers['Content-Length'] = Buffer.byteLength(htmlTemplate);
+  res.writeHead(200, headers);
+  res.end(htmlTemplate);
 }
 
 // ==========================================
@@ -1800,6 +1887,12 @@ const htmlTemplate = `<!DOCTYPE html>
   ::-webkit-scrollbar-thumb:hover { background:var(--accent-2); }
   ::selection { background:var(--err); color:#fff; }
   @media (prefers-reduced-motion: reduce) { .card, .card-elevated { animation:none; } .btn, .nav-link, .shop-item, .opt-row { transition:none; } }
+  .api-item { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); padding:11px; display:flex; flex-direction:column; gap:8px; }
+  .api-code { font-family:'IBM Plex Mono',monospace; font-size:10.5px; font-weight:500; background:#120d33; border:2px solid var(--ink); border-radius:8px; padding:8px 10px; white-space:pre-wrap; word-break:break-all; margin:0; }
+  .api-actions { display:flex; flex-wrap:wrap; gap:7px; }
+  .an-card { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); padding:11px 13px; }
+  .an-value { font-size:24px; font-family:'Bangers',cursive; font-weight:400; letter-spacing:0.05em; margin-right:8px; }
+  .an-card svg { display:block; width:100%; height:64px; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -1859,6 +1952,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <button onclick="switchView('request')" data-nav="request" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>Request Fitur</button>
     <button onclick="switchView('contact')" data-nav="contact" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>Hubungi Kami</button>
     <button id="nav-admin-btn" onclick="switchView('admin')" data-nav="admin" class="nav-link hide"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Panel Admin</button>
+    <button id="nav-analytics-btn" onclick="switchView('analytics')" data-nav="analytics" class="nav-link hide"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg> Analitik Server</button>
     <div style="margin-top:auto; padding-top:14px; border-top:1px solid var(--line-2);">
       <div style="display:flex; align-items:center; gap:10px; padding:9px; background:var(--bg-2); border-radius:10px; border:1px solid var(--line-2); margin-bottom:9px;">
         <div class="brand-mark" style="width:34px; height:34px; font-size:14px; background:var(--bg-1); border:1px solid var(--line-2); box-shadow:none;"><span id="drawer-avatar" style="color:var(--accent);">?</span></div>
@@ -2079,14 +2173,6 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="apiDeleteKey()" class="btn btn-ghost">Hapus Key</button>
         </div>
       </div>
-      <div class="card" style="display:flex; flex-direction:column; gap:9px;">
-        <div class="section-head">Tes API</div>
-        <div style="font-size:11px; color:var(--text-2);">Kirim request sungguhan ke endpoint untuk memeriksa apakah API key diterima dan layanan merespons. Tes ini menjalankan fitur yang dipilih dan dapat memakai limit request.</div>
-        <label for="api-test-endpoint" style="font-size:11px; font-weight:700;">Endpoint API (beserta parameter)</label>
-        <input id="api-test-endpoint" class="input" type="text" value="/api/tempmail/sendinbox?inbox=EMAIL_ANDA" placeholder="/api/tempmail/sendinbox?inbox=..." autocomplete="off">
-        <button id="api-test-btn" onclick="apiTestEndpoint()" class="btn">🔎 Tes API Sekarang</button>
-        <div id="api-test-result" class="mono" style="display:none; white-space:pre-wrap; word-break:break-word; font-size:11px; padding:10px; border-radius:8px; background:var(--bg-2,rgba(127,127,127,.08));"></div>
-      </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
         <div class="stat"><div><div class="stat-label">Total Request</div><div id="api-total" class="stat-value">0</div></div></div>
         <div class="stat"><div><div class="stat-label">Limit Request Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
@@ -2096,6 +2182,31 @@ const htmlTemplate = `<!DOCTYPE html>
       <div class="card">
         <div class="section-head">Request Terbaru (live)</div>
         <div id="api-logs" style="display:flex; flex-direction:column; gap:5px; font-size:11px; max-height:220px; overflow-y:auto;"></div>
+      </div>
+      <div class="card" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="section-head">Daftar API</div>
+        <div id="api-key-state" style="font-size:11px; color:var(--text-1);"></div>
+        <button onclick="apiToggleKey()" id="api-toggle-key" class="btn btn-ghost btn-xs">Tampilkan Key</button>
+        <div id="api-list" style="display:flex; flex-direction:column; gap:10px;"></div>
+      </div>
+      <div class="card" id="api-tester" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="section-head">Tes API</div>
+        <div style="font-size:11.5px; color:var(--text-1); line-height:1.6;">
+          <div>1. Tekan <b>Buat Key Baru</b> (sekali saja). Key otomatis terpasang.</div>
+          <div>2. Pilih API di bawah, lalu isi parameternya.</div>
+          <div>3. Tekan <b>Kirim Tes</b>. Setiap tes yang berhasil memakai <b>10 request</b>.</div>
+          <div>4. Lihat status, waktu, dan respon. Kode 200 berarti berhasil, 401 key salah, 429 limit habis, 502 layanan gagal.</div>
+        </div>
+        <select id="api-test-select" class="inp" onchange="apiTesterSelect()"></select>
+        <div id="api-test-desc" style="font-size:11.5px; color:var(--text-1);"></div>
+        <div><label class="field-label" id="api-test-label" for="api-test-input">Parameter</label><input type="text" id="api-test-input" class="inp mono" oninput="apiTesterPreview()" autocomplete="off"></div>
+        <pre id="api-test-url" class="api-code"></pre>
+        <button id="api-test-btn" onclick="apiRunTest()" class="btn">Kirim Tes</button>
+        <div id="api-test-result" class="hide" style="display:flex; flex-direction:column; gap:8px;">
+          <div id="api-test-status" style="font-size:12px;"></div>
+          <pre id="api-test-body" class="api-code" style="max-height:260px; overflow-y:auto;"></pre>
+          <button onclick="apiCopyText(document.getElementById('api-test-body').textContent, 'Respon')" class="btn btn-ghost btn-xs">Salin Respon</button>
+        </div>
       </div>
       <div class="card">
         <div class="section-head">Cara Pakai</div>
@@ -2316,6 +2427,24 @@ const htmlTemplate = `<!DOCTYPE html>
           <input type="password" id="confirm-password-input" placeholder="Konfirmasi" class="inp">
           <button onclick="handleChangePassword()" class="btn">Ubah Password</button>
         </div>
+      </div>
+    </div>
+
+    <div id="section-analytics" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
+        <div class="section-head" style="margin:0; color:var(--info);">Analitik Server</div>
+        <button onclick="switchView('generator')" class="btn btn-ghost btn-xs">← Kembali</button>
+      </div>
+      <div>
+        <div style="display:flex; gap:7px; margin-bottom:9px;">
+          <select id="an-range" class="inp" style="flex:1;" onchange="loadAdminAnalytics()">
+            <option value="24h">24 jam terakhir (WIB)</option>
+            <option value="7d">7 hari terakhir</option>
+          </select>
+          <button onclick="loadAdminAnalytics()" class="btn btn-ghost btn-xs">Refresh</button>
+        </div>
+        <div id="an-list" style="display:flex; flex-direction:column; gap:9px;"></div>
+        <div id="an-note" style="font-size:10.5px; color:var(--text-2); margin-top:7px;"></div>
       </div>
     </div>
 
@@ -2900,7 +3029,7 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-apikey','section-hdfoto','section-tempmail','section-orders','section-contact'].forEach(id => { document.getElementById(id).classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-apikey','section-hdfoto','section-tempmail','section-orders','section-contact','section-analytics'].forEach(id => { document.getElementById(id).classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
@@ -2920,6 +3049,11 @@ function switchView(viewName) {
     document.getElementById('section-admin').classList.remove('hide');
     loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders();
   }
+  else if (viewName === 'analytics') {
+    if (!isAdminUser) return showToast('Akses ditolak!', 'error');
+    document.getElementById('section-analytics').classList.remove('hide');
+    startAdminAnalytics();
+  }
 }
 
 // ====== ENDPOINT / URL TIAP FITUR (sisi klien) ======
@@ -2935,7 +3069,7 @@ function normalizeClientFeaturePath(p) {
 
 function featureUrlSync(viewName) {
   if (featureUrlSilent) return;
-  if (viewName === 'admin' && !isAdminUser) return;
+  if ((viewName === 'admin' || viewName === 'analytics') && !isAdminUser) return;
   var target = FEATURE_PATHS[viewName];
   if (!target || location.pathname === target) return;
   try { history.pushState({ view: viewName }, '', target); } catch (e) {}
@@ -2953,7 +3087,7 @@ function openFeatureView(viewName) {
 function applyFeatureRoute() {
   var view = FEATURE_ROUTE_MAP[normalizeClientFeaturePath(location.pathname)];
   if (!view) return;
-  if (view === 'admin' && !isAdminUser) {
+  if ((view === 'admin' || view === 'analytics') && !isAdminUser) {
     showToast('Akses ditolak!', 'error');
     try { history.replaceState({ view: 'generator' }, '', FEATURE_PATHS.generator); } catch (e) {}
     return;
@@ -2967,7 +3101,7 @@ function applyFeatureRoute() {
 window.addEventListener('popstate', function() {
   if (!loggedInUsername) return;
   var view = FEATURE_ROUTE_MAP[normalizeClientFeaturePath(location.pathname)] || 'generator';
-  if (view === 'admin' && !isAdminUser) view = 'generator';
+  if ((view === 'admin' || view === 'analytics') && !isAdminUser) view = 'generator';
   openFeatureView(view);
 });
 
@@ -3435,6 +3569,7 @@ function apiSyncKeyBox(data) {
   document.getElementById('api-newkey').innerText = match ? apiPlainKey : '';
   document.getElementById('api-newkey-box').classList.toggle('hide', !match);
   document.getElementById('api-copy-hint').classList.toggle('hide', match || !data.hasKey);
+  apiRenderList();
 }
 
 function apiRender(data) {
@@ -3450,56 +3585,6 @@ function apiRender(data) {
   document.getElementById('api-logs').innerHTML = logs.length ? logs.map(function(l) {
     return '<div class="hist-item">' + escapeHtml(new Date(l.at).toLocaleString('id-ID')) + ' • ' + escapeHtml(l.service) + ' • ' + Number(l.code) + '</div>';
   }).join('') : '<p style="color:var(--text-2); text-align:center;">Belum ada request</p>';
-}
-
-async function apiTestEndpoint() {
-  var input = document.getElementById('api-test-endpoint');
-  var result = document.getElementById('api-test-result');
-  var button = document.getElementById('api-test-btn');
-  var endpoint = String(input && input.value || '').trim();
-  if (!endpoint) return showToast('Masukkan endpoint API yang ingin dites.', 'error');
-  if (!apiPlainKey) {
-    try { apiPlainKey = localStorage.getItem(apiStoreName()) || ''; } catch (e) {}
-  }
-  if (!apiPlainKey) return showToast('API key belum tersedia. Buat API key terlebih dahulu.', 'error');
-  if (!endpoint.startsWith('/api/') || endpoint.startsWith('//')) {
-    return showToast('Gunakan path endpoint lokal yang diawali /api/.', 'error');
-  }
-  var target;
-  try {
-    target = new URL(endpoint, location.origin);
-    if (target.origin !== location.origin) throw new Error('Origin tidak diizinkan');
-  } catch (e) { return showToast('Endpoint tidak valid.', 'error'); }
-  result.style.display = 'block';
-  result.style.color = 'var(--text-2)';
-  result.textContent = '⏳ Menghubungi endpoint API...';
-  button.disabled = true;
-  button.textContent = 'Menguji...';
-  var started = Date.now();
-  try {
-    var response = await fetch(target.pathname + target.search, {
-      method: 'GET',
-      headers: { 'X-apikey': apiPlainKey, 'Accept': 'application/json' },
-      cache: 'no-store'
-    });
-    var raw = await response.text();
-    var parsed;
-    try { parsed = JSON.parse(raw); } catch (e) { parsed = raw; }
-    var elapsed = Date.now() - started;
-    var apiSuccess = response.ok && parsed && typeof parsed === 'object' && parsed.status === true;
-    result.style.color = apiSuccess ? 'var(--success, #16a34a)' : 'var(--danger, #dc2626)';
-    result.textContent = (apiSuccess ? '✅ API BERHASIL' : '❌ API GAGAL / PERLU DIPERIKSA') +
-      '\\nHTTP: ' + response.status + ' ' + response.statusText +
-      '\\nWaktu respons: ' + elapsed + ' ms' +
-      '\\nHasil: ' + (typeof parsed === 'string' ? parsed.slice(0, 4000) : JSON.stringify(parsed, null, 2).slice(0, 4000));
-    apiRefresh();
-  } catch (e) {
-    result.style.color = 'var(--danger, #dc2626)';
-    result.textContent = '❌ Tidak dapat terhubung ke endpoint API.\\n' + (e.message || 'Kesalahan jaringan');
-  } finally {
-    button.disabled = false;
-    button.textContent = '🔎 Tes API Sekarang';
-  }
 }
 
 function apiRenderDocs() {
@@ -3562,6 +3647,209 @@ function apiCopyKey() {
   if (!apiPlainKey) return;
   if (!navigator.clipboard) return apiCopyFallback(apiPlainKey);
   navigator.clipboard.writeText(apiPlainKey).then(function() { showToast('API key tersalin!', 'success'); }).catch(function() { apiCopyFallback(apiPlainKey); });
+}
+
+// ====== DAFTAR API & TES API ======
+var API_ITEMS = [
+  { name: 'HD Foto', path: '/api/unsclape/image', param: 'send', sample: 'URL_GAMBAR', label: 'URL gambar (http/https)', desc: 'Memperjelas / upscale foto dari URL gambar publik.' },
+  { name: 'Buat Temp Mail', path: '/api/tempmail/sendmail', param: 'email', sample: 'EMAIL', label: 'Email', desc: 'Membuat email sementara.' },
+  { name: 'Cek Inbox', path: '/api/tempmail/sendinbox', param: 'inbox', sample: 'EMAIL', label: 'Alamat email sementara', desc: 'Melihat pesan masuk pada email sementara.' }
+];
+var apiShowKey = false;
+var apiListSignature = null;
+var apiTestBusy = false;
+
+function apiUrlFor(item, value) {
+  return location.origin + item.path + '?' + item.param + '=' + (value ? encodeURIComponent(value) : item.sample);
+}
+function apiKeyText(real) {
+  if (!apiPlainKey) return 'API_KEY_ANDA';
+  return (real || apiShowKey) ? apiPlainKey : apiPlainKey.slice(0, 8) + '...' + apiPlainKey.slice(-4);
+}
+function apiCurlFor(item, real, value) {
+  return 'curl "' + apiUrlFor(item, value) + '" -H "X-apikey: ' + apiKeyText(real) + '"';
+}
+function apiJsFor(item) {
+  return [
+    'const res = await fetch("' + apiUrlFor(item) + '", {',
+    '  headers: { "X-apikey": "' + apiKeyText(true) + '" }',
+    '});',
+    'console.log(await res.json());'
+  ].join(String.fromCharCode(10));
+}
+function apiCopyText(text, label) {
+  var done = function() { showToast(label + ' tersalin!', 'success'); };
+  var fallback = function() {
+    var el = document.createElement('textarea');
+    el.value = text; el.style.position = 'fixed'; el.style.opacity = '0';
+    document.body.appendChild(el); el.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    el.remove();
+    if (ok) done(); else showToast('Gagal menyalin', 'error');
+  };
+  if (!navigator.clipboard) return fallback();
+  navigator.clipboard.writeText(text).then(done).catch(fallback);
+}
+function apiMakeEl(tag, className, text) {
+  var el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+function apiRenderList() {
+  var signature = loggedInUsername + '|' + apiPlainKey + '|' + apiShowKey;
+  if (signature === apiListSignature) return;
+  apiListSignature = signature;
+  document.getElementById('api-key-state').textContent = apiPlainKey ? 'API key kamu sudah terpasang. Tinggal salin.' : 'Buat API key dulu di atas agar otomatis terpasang.';
+  var toggle = document.getElementById('api-toggle-key');
+  toggle.textContent = apiShowKey ? 'Sembunyikan Key' : 'Tampilkan Key';
+  toggle.classList.toggle('hide', !apiPlainKey);
+  var list = document.getElementById('api-list');
+  list.innerHTML = '';
+  API_ITEMS.forEach(function(item, index) {
+    var box = apiMakeEl('div', 'api-item');
+    var head = apiMakeEl('div');
+    head.appendChild(apiMakeEl('span', 'badge badge-ok', 'GET'));
+    head.appendChild(apiMakeEl('b', '', ' ' + item.name));
+    box.appendChild(head);
+    box.appendChild(apiMakeEl('div', '', item.desc + ' Biaya: 10 request.'));
+    box.appendChild(apiMakeEl('pre', 'api-code', apiCurlFor(item, false)));
+    var actions = apiMakeEl('div', 'api-actions');
+    [
+      ['Salin URL', function() { apiCopyText(apiUrlFor(item), 'URL'); }],
+      ['Salin cURL', function() { apiCopyText(apiCurlFor(item, true), 'cURL'); }],
+      ['Salin JavaScript', function() { apiCopyText(apiJsFor(item), 'Kode JavaScript'); }],
+      ['Tes', function() {
+        document.getElementById('api-test-select').value = String(index);
+        apiTesterSelect();
+        document.getElementById('api-tester').scrollIntoView({ behavior: 'smooth' });
+      }]
+    ].forEach(function(action) {
+      var btn = apiMakeEl('button', 'btn btn-ghost btn-xs', action[0]);
+      btn.onclick = action[1];
+      actions.appendChild(btn);
+    });
+    box.appendChild(actions);
+    list.appendChild(box);
+  });
+  var select = document.getElementById('api-test-select');
+  if (!select.options.length) {
+    API_ITEMS.forEach(function(item, index) { select.add(new Option(item.name, String(index))); });
+    apiTesterSelect();
+  } else apiTesterPreview();
+}
+function apiToggleKey() { apiShowKey = !apiShowKey; apiRenderList(); }
+function apiTesterItem() { return API_ITEMS[Number(document.getElementById('api-test-select').value) || 0]; }
+function apiTesterSelect() {
+  var item = apiTesterItem();
+  document.getElementById('api-test-desc').textContent = item.desc + ' Format respon: creator, status, data (atau message jika gagal).';
+  document.getElementById('api-test-label').textContent = item.label;
+  var input = document.getElementById('api-test-input');
+  input.value = ''; input.placeholder = item.sample;
+  document.getElementById('api-test-result').classList.add('hide');
+  apiTesterPreview();
+}
+function apiTesterPreview() {
+  document.getElementById('api-test-url').textContent = apiCurlFor(apiTesterItem(), false, document.getElementById('api-test-input').value.trim());
+}
+async function apiRunTest() {
+  if (apiTestBusy) return;
+  if (!apiPlainKey) return showToast('Buat API key dulu!', 'error');
+  var item = apiTesterItem();
+  var value = document.getElementById('api-test-input').value.trim();
+  if (!value) return showToast('Isi parameter dulu!', 'error');
+  if (!confirm('Kirim tes? Jika berhasil memakai 10 request.')) return;
+  apiTestBusy = true;
+  var btn = document.getElementById('api-test-btn');
+  var status = document.getElementById('api-test-status');
+  var body = document.getElementById('api-test-body');
+  btn.disabled = true; btn.textContent = 'Mengirim...';
+  document.getElementById('api-test-result').classList.remove('hide');
+  status.textContent = 'Menunggu respon...'; body.textContent = '';
+  var started = Date.now();
+  try {
+    var res = await fetch(apiUrlFor(item, value), { headers: { 'X-apikey': apiPlainKey } });
+    var text = await res.text();
+    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
+    var remain = res.headers.get('X-Request-Remaining');
+    status.textContent = (res.ok ? '✅ ' : '❌ ') + 'HTTP ' + res.status + ' • ' + (Date.now() - started) + ' ms' + (remain ? ' • sisa request: ' + remain : '');
+    body.textContent = text;
+    apiRefresh();
+  } catch (e) {
+    status.textContent = '❌ Gagal terhubung';
+    body.textContent = e.message;
+  } finally {
+    apiTestBusy = false; btn.disabled = false; btn.textContent = 'Kirim Tes';
+  }
+}
+
+// ====== ANALITIK ADMIN ======
+var analyticsTimer = null;
+var analyticsSeq = 0;
+
+function startAdminAnalytics() {
+  loadAdminAnalytics();
+  if (analyticsTimer) clearInterval(analyticsTimer);
+  analyticsTimer = setInterval(function() {
+    if (currentView !== 'analytics') { clearInterval(analyticsTimer); analyticsTimer = null; return; }
+    if (!document.hidden) loadAdminAnalytics();
+  }, 30000);
+}
+function analyticsNumber(n) {
+  return new Intl.NumberFormat('id-ID', { notation: 'compact', maximumFractionDigits: 2 }).format(n);
+}
+function analyticsBytes(n) {
+  var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toLocaleString('id-ID', { maximumFractionDigits: 2 }) + ' ' + units[i];
+}
+function analyticsPercent(part, whole) { return whole ? part / whole * 100 : 0; }
+function analyticsChart(values) {
+  var max = Math.max.apply(null, values.concat([0])) || 1;
+  var line = values.map(function(v, i) {
+    return (i / Math.max(1, values.length - 1) * 300).toFixed(1) + ',' + (62 - v / max * 58).toFixed(1);
+  }).join(' ');
+  return '<svg viewBox="0 0 300 64" preserveAspectRatio="none">' +
+    '<polygon points="0,62 ' + line + ' 300,62" fill="rgba(76,201,240,0.18)"/>' +
+    '<polyline points="' + line + '" fill="none" stroke="#4cc9f0" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>';
+}
+async function loadAdminAnalytics() {
+  if (!isAdminUser) return;
+  var list = document.getElementById('an-list');
+  var note = document.getElementById('an-note');
+  var seq = ++analyticsSeq;
+  try {
+    var res = await fetch('/api/admin/analytics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken'), range: document.getElementById('an-range').value }) });
+    var data = await res.json();
+    if (seq !== analyticsSeq) return;
+    if (!data.success) throw new Error(data.message || 'Gagal memuat');
+    var metrics = [
+      { name: 'Total permintaan', get: function(d) { return d.r; }, show: analyticsNumber },
+      { name: 'Total transfer data', get: function(d) { return d.b; }, show: analyticsBytes },
+      { name: 'Total kunjungan', get: function(d) { return d.v; }, show: analyticsNumber },
+      { name: 'Tingkat hit cache halaman', rate: true, get: function(d) { return analyticsPercent(d.h, d.v); } },
+      { name: 'Tingkat kesalahan 5xx', rate: true, bad: true, get: function(d) { return analyticsPercent(d.e, d.r); } }
+    ];
+    list.innerHTML = metrics.map(function(m) {
+      var now = m.get(data.total);
+      var before = m.get(data.previous);
+      var value = m.rate ? now.toFixed(2).replace('.', ',') + '%' : m.show(now);
+      var trend = '<span style="font-size:11px; color:var(--text-2);">belum ada pembanding</span>';
+      if (before > 0) {
+        var change = (now - before) / before * 100;
+        var good = m.bad ? change <= 0 : change >= 0;
+        trend = '<span style="font-size:12px; color:' + (good ? 'var(--ok)' : 'var(--err)') + ';">' + (change >= 0 ? '↗ ' : '↘ ') + Math.abs(change).toFixed(1).replace('.', ',') + '%</span>';
+      }
+      return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + value + '</span>' + trend + analyticsChart(data.points.map(m.get)) + '</div>';
+    }).join('');
+    note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • dihitung sejak fitur ini dipasang • otomatis tiap 30 detik';
+  } catch (e) {
+    if (seq !== analyticsSeq) return;
+    list.innerHTML = '';
+    note.textContent = e.message;
+  }
 }
 
 async function fetchServerStatus(force = false) {
@@ -3732,7 +4020,7 @@ function applySession(data) {
   loadGlobalChat();
   chatRefreshInterval = setInterval(() => { if (!isPageVisible) return; if (currentView !== 'chat') checkNewChatMessages(); else loadGlobalChat(); }, CACHE_DURATION.chat);
   const roleBadge = document.getElementById('role-badge');
-  if (data.isAdmin) { roleBadge.className = 'badge badge-warn'; roleBadge.innerText = '👑 Admin'; document.getElementById('nav-admin-btn').classList.remove('hide'); }
+  if (data.isAdmin) { roleBadge.className = 'badge badge-warn'; roleBadge.innerText = '👑 Admin'; document.getElementById('nav-admin-btn').classList.remove('hide'); document.getElementById('nav-analytics-btn').classList.remove('hide'); }
   else if (data.isVip) { roleBadge.className = 'badge badge-accent'; roleBadge.innerText = '⭐ VIP'; }
   else { roleBadge.className = 'badge badge-muted'; roleBadge.innerText = 'User'; }
   try { applyFeatureRoute(); } catch (e) {}
@@ -5187,17 +5475,13 @@ function readBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  analyticsTrack(req, res);
   const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
   let currentServerStatus = await getServerStatusFromDb();
 
   try {
     if (parsedUrl.pathname === '/' && req.method === 'GET') {
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
-        'Content-Length': Buffer.byteLength(htmlTemplate)
-      });
-      res.end(htmlTemplate);
+      sendHtmlPage(req, res);
 
     } else if (parsedUrl.pathname.indexOf('/hd-tmp/') === 0 && req.method === 'GET') {
       const tok = parsedUrl.pathname.slice('/hd-tmp/'.length);
@@ -5260,12 +5544,7 @@ const server = http.createServer(async (req, res) => {
 
     } else if (req.method === 'GET' && findFeatureByPath(parsedUrl.pathname)) {
       // Halaman tiap fitur (membuka aplikasi langsung di fitur terkait)
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
-        'Content-Length': Buffer.byteLength(htmlTemplate)
-      });
-      res.end(htmlTemplate);
+      sendHtmlPage(req, res);
 
     } else if (parsedUrl.pathname === '/api/features' && req.method === 'GET') {
       jsonResponse(res, 200, { success: true, features: FEATURE_ROUTES.map(featureToJson) });
@@ -5275,6 +5554,16 @@ const server = http.createServer(async (req, res) => {
       const feature = FEATURE_ROUTES.find(f => f.id === featureKey || f.path === '/' + featureKey || (f.aliases || []).indexOf('/' + featureKey) !== -1);
       if (!feature) return jsonResponse(res, 404, { success: false, message: 'Fitur tidak ditemukan' });
       jsonResponse(res, 200, { success: true, feature: featureToJson(feature) });
+
+    } else if (parsedUrl.pathname === '/api/admin/analytics' && req.method === 'POST') {
+      // Wajib sesi login yang sah DAN akun admin (username saja tidak cukup)
+      let p = {};
+      try { p = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {}
+      const cleanUser = String(p.username || '').toLowerCase();
+      const valid = !!cleanUser && !/[.#$\[\]\/\s]/.test(cleanUser) && !!p.token && (await validateSessionToken(cleanUser, p.token));
+      const adminObj = valid ? await getUserFromDb(cleanUser) : null;
+      if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Akses ditolak. Login ulang sebagai admin.' });
+      jsonResponse(res, 200, Object.assign({ success: true }, await analyticsReport(p.range)));
 
     } else if (parsedUrl.pathname === '/api/status') {
       jsonResponse(res, 200, { status: currentServerStatus });
