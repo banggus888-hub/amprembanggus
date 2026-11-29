@@ -963,6 +963,31 @@ function tempMailParseContent(htmlString) {
   return { clean_text: text.substring(0, TEMPMAIL_MAX_CONTENT), links, alight_magic_links: alightMagicLinks };
 }
 
+const TEMPMAIL_MAX_HTML = 60000;
+// Membersihkan HTML email agar aman ditampilkan (tanpa script/form/iframe/event handler) tetapi tetap utuh seperti aslinya.
+function tempMailSanitizeHtml(rawInput) {
+  let raw = String(rawInput || '');
+  if (!raw.trim()) return '';
+  if (!/<[a-z][\s\S]*>/i.test(raw)) {
+    // Email teks biasa -> ubah jadi HTML sederhana, URL & alamat email dibuat bisa diklik
+    const esc = raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const linked = esc
+      .replace(/(https?:\/\/[^\s<]+)/gi, '<a href="$1">$1</a>')
+      .replace(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '<a href="mailto:$1">$1</a>');
+    return '<div style="white-space:pre-wrap">' + linked + '</div>';
+  }
+  const bodyMatch = raw.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  if (bodyMatch) raw = bodyMatch[1];
+  raw = raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|iframe|object|embed|form|noscript|applet|frame|frameset|meta|link|base|title|head)\b[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(script|iframe|object|embed|form|noscript|applet|frame|frameset|meta|link|base|input|button|textarea|select)\b[^>]*>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s(href|src|action|formaction|xlink:href)\s*=\s*("|')?\s*(javascript|vbscript|data:text\/html)[^"'>\s]*("|')?/gi, ' $1="#"')
+    .replace(/expression\s*\(|javascript\s*:/gi, '');
+  return raw.trim();
+}
+
 function tempMailNormalizeMessage(msg) {
   const parsed = tempMailParseContent(msg && msg.content);
   const from = String((msg && (msg.fromName || msg.fromAddress)) || '');
@@ -971,6 +996,8 @@ function tempMailNormalizeMessage(msg) {
   const id = (msg && msg.id !== undefined && msg.id !== null && String(msg.id) !== '')
     ? String(msg.id)
     : crypto.createHash('md5').update(from + '|' + subject + '|' + String(dateVal)).digest('hex');
+  let htmlContent = tempMailSanitizeHtml(msg && msg.content);
+  if (htmlContent.length > TEMPMAIL_MAX_HTML) htmlContent = ''; // terlalu besar: tampilkan versi teks saja
   return {
     id,
     from,
@@ -979,6 +1006,7 @@ function tempMailNormalizeMessage(msg) {
     date: dateVal,
     preview: String((msg && msg.preview) || '').substring(0, 300),
     clean_content: parsed.clean_text,
+    html_content: htmlContent,
     extracted_links: parsed.links
   };
 }
@@ -1297,7 +1325,7 @@ function extractAlightLinks(value) {
   return Array.from(found);
 }
 
-// Layanan publik: satu request fitur menghabiskan 10 limit request.
+// Layanan publik: satu request fitur menghabiskan 10 limit request (kecuali Verifikasi Alight Motion: gratis).
 const API_SERVICES = {
   '/api/alightmotion/magiclink': {
     cost: 10, name: 'Alight Motion Magic Link',
@@ -1308,7 +1336,7 @@ const API_SERVICES = {
     }
   },
   '/api/alightmotion/verifikasi': {
-    cost: 10, name: 'Alight Motion Verifikasi',
+    cost: 0, name: 'Alight Motion Verifikasi (gratis, tanpa limit request)',
     run: async (ctx) => {
       const email = String(ctx.params.get('email') || '').trim();
       const url = String(ctx.params.get('url') || ctx.params.get('link') || '').trim();
@@ -2171,6 +2199,7 @@ const htmlTemplate = `<!DOCTYPE html>
           <input type="text" id="magic-url" placeholder="https://alight-creative..." class="inp mono" style="font-size:11.5px;">
         </div>
         <button onclick="handleActivate()" class="btn btn-ok">Verifikasi Sekarang</button>
+        <div style="font-size:10.5px; color:var(--text-2); line-height:1.5;">Kirim Magic Link memakai limit request. <strong style="color:var(--ok);">Verifikasi magic link gratis</strong> — tidak memakai limit request.</div>
       </div>
       <div class="card" style="display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:var(--info);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 12v10H4V12"/><path d="M2 7h20v5H2z"/><path d="M12 22V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>Klaim Kode Redeem</div>
@@ -2213,7 +2242,7 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info); display:flex; gap:6px; align-items:flex-start;">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap email baru = -1 limit request. Jika gagal, limit request otomatis dikembalikan. Melihat inbox &amp; riwayat gratis.</span>
+        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap email baru = -10 limit request. Jika gagal, limit request otomatis dikembalikan. Melihat inbox &amp; riwayat gratis.</span>
       </div>
       <div class="card" style="border-color:rgba(16,185,129,0.3); display:flex; flex-direction:column; gap:10px;">
         <div class="section-head" style="color:#6ee7b7;">Email</div>
@@ -2339,7 +2368,7 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info); display:flex; gap:6px; align-items:flex-start;">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap generate HD = -1 limit request. Jika gagal, limit request otomatis dikembalikan.</span>
+        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap generate HD = -10 limit request. Jika gagal, limit request otomatis dikembalikan.</span>
       </div>
       <div class="card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:#67e8f9;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Upload Foto</div>
@@ -3508,6 +3537,37 @@ function tmRenderCurrent(email) {
   if (email.isCurrent || !tmCurrentId) back.classList.add('hide'); else back.classList.remove('hide');
 }
 
+function tmFullDate(v) {
+  if (v === undefined || v === null || v === '') return '';
+  var d = new Date(v);
+  if (isNaN(d.getTime())) return String(v);
+  return d.toLocaleString('id-ID', { weekday:'long', day:'numeric', month:'long', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit' });
+}
+function tmLinkify(text) {
+  var out = escapeHtml(text || '');
+  out = out.replace(/(https?:[/][/][^ <]+)/gi, function(u) { return '<a href="' + u + '">' + u + '</a>'; });
+  out = out.replace(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,})/g, function(m, a, off, str) {
+    return str.charAt(off - 1) === ':' || str.charAt(off - 1) === '"' ? m : '<a href="mailto:' + m + '">' + m + '</a>';
+  });
+  return out;
+}
+function tmBuildSrcdoc(m) {
+  var body = m.html_content ? m.html_content : '<div style="white-space:pre-wrap">' + tmLinkify(m.clean_content || m.preview || '(kosong)') + '</div>';
+  var csp = "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:";
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
+    '<base target="_blank"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<style>html,body{margin:0;padding:0;background:#fff;color:#202124;}' +
+    'body{padding:14px 12px;font-family:Roboto,Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;word-break:break-word;overflow-wrap:anywhere;}' +
+    'a{color:#1a56db;} img{max-width:100%;height:auto;} table{max-width:100%;} pre{white-space:pre-wrap;}</style></head><body>' + body + '</body></html>';
+}
+function tmFitFrame(frame) {
+  try {
+    var d = frame.contentDocument;
+    if (!d) return;
+    var h = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0);
+    frame.style.height = (h + 4) + 'px';
+  } catch (e) {}
+}
 function tmRenderMessages() {
   var c = document.getElementById('tm-inbox-list');
   if (!tmMessages.length) {
@@ -3526,7 +3586,15 @@ function tmRenderMessages() {
         (open ? '' : '<div style="font-size:10.5px; color:var(--text-2); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(m.preview || '') + '</div>') +
       '</div>';
     if (open) {
-      html += '<div style="margin-top:8px; padding:8px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:8px; font-size:11px; white-space:pre-wrap; word-break:break-word; max-height:320px; overflow-y:auto;">' + escapeHtml(m.clean_content || m.preview || '(kosong)') + '</div>';
+      html += '<div style="margin-top:8px; padding:8px 10px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:8px; font-size:10.5px; line-height:1.55; word-break:break-word;">' +
+        '<div><span style="color:var(--text-2);">Dari:</span> ' + escapeHtml(m.from || '') + (m.fromAddress ? ' &lt;' + escapeHtml(m.fromAddress) + '&gt;' : '') + '</div>' +
+        '<div><span style="color:var(--text-2);">Kepada:</span> ' + escapeHtml(tmLastEmail ? tmLastEmail.address : '') + '</div>' +
+        '<div><span style="color:var(--text-2);">Tanggal:</span> ' + escapeHtml(tmFullDate(m.date)) + '</div>' +
+        '<div><span style="color:var(--text-2);">Subjek:</span> ' + escapeHtml(m.subject || '(tanpa subjek)') + '</div>' +
+      '</div>';
+      html += '<div style="margin-top:8px; border-radius:12px; overflow:hidden; border:1px solid var(--line-2); background:#fff;">' +
+        '<iframe id="tm-frame-' + i + '" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" onload="tmFitFrame(this)" style="width:100%; height:240px; border:0; display:block; background:#fff;" srcdoc="' + tmAttr(tmBuildSrcdoc(m)) + '"></iframe>' +
+      '</div>';
       var links = (m.extracted_links || []).filter(function(l) { return l.indexOf('http://') === 0 || l.indexOf('https://') === 0; });
       if (links.length) {
         html += '<div style="margin-top:7px; display:flex; flex-direction:column; gap:5px;">';
@@ -3609,7 +3677,7 @@ async function tmGenerate() {
   if (!loggedInUsername) return showToast('Login dulu!', 'error');
   if (tmBusy) return;
   if (!guardServerOnline('Temp Mail')) return;
-  if (tmCurrentId && !confirm('Buat email baru? Memakai 1 limit request. Email lama tetap ada di riwayat (pesan yang sudah termuat), tapi inbox barunya tidak dipantau lagi.')) return;
+  if (tmCurrentId && !confirm('Buat email baru? Memakai 10 limit request. Email lama tetap ada di riwayat (pesan yang sudah termuat), tapi inbox barunya tidak dipantau lagi.')) return;
   tmBusy = true;
   var btn = document.getElementById('tm-btn-generate');
   var btnText = document.getElementById('tm-btn-text');
@@ -3701,7 +3769,7 @@ function apiRenderDocs() {
   var base = location.origin;
   var head = ' -H "X-apikey: API_KEY_ANDA"';
   document.getElementById('api-docs').textContent = [
-    'Semua endpoint memakai 10 request. Header X-apikey wajib.',
+    'Semua endpoint memakai 10 request, kecuali Verifikasi Alight Motion yang gratis. Header X-apikey wajib.',
     'Magic link Alight Motion', 'curl "' + base + '/api/alightmotion/magiclink?email=EMAIL"' + head, '',
     'Verifikasi Alight Motion', 'curl "' + base + '/api/alightmotion/verifikasi?email=EMAIL&url=MAGIC_LINK"' + head, '',
     'Netflix send token', 'curl "' + base + '/api/Netflixtolem/sendtoken?send=VALUE"' + head, '',
@@ -3823,7 +3891,7 @@ function apiRenderList() {
     head.appendChild(apiMakeEl('span', 'badge badge-ok', 'GET'));
     head.appendChild(apiMakeEl('b', '', ' ' + item.name));
     box.appendChild(head);
-    box.appendChild(apiMakeEl('div', '', item.desc + ' Biaya: 10 request.'));
+    box.appendChild(apiMakeEl('div', '', item.desc + (item.path === '/api/alightmotion/verifikasi' ? ' Biaya: gratis (tanpa limit request).' : ' Biaya: 10 request.')));
     box.appendChild(apiMakeEl('pre', 'api-code', apiCurlFor(item, false)));
     var actions = apiMakeEl('div', 'api-actions');
     [
@@ -3869,7 +3937,7 @@ async function apiRunTest() {
   var item = apiTesterItem();
   var value = document.getElementById('api-test-input').value.trim();
   if (!value) return showToast('Isi parameter dulu!', 'error');
-  if (!confirm('Kirim tes? Jika berhasil memakai 10 request.')) return;
+  if (!confirm(item.path === '/api/alightmotion/verifikasi' ? 'Kirim tes? Verifikasi gratis, tidak memakai limit request.' : 'Kirim tes? Jika berhasil memakai 10 request.')) return;
   apiTestBusy = true;
   var btn = document.getElementById('api-test-btn');
   var status = document.getElementById('api-test-status');
@@ -6790,24 +6858,10 @@ const server = http.createServer(async (req, res) => {
       if (!userObj) return jsonResponse(res, 403, { error: 'User tidak valid.' });
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { error: 'Server offline.' });
       if (!email || !verifyUrl) return jsonResponse(res, 400, { error: 'Parameter email dan url diperlukan.' });
-      let quotaEntry = null;
-      if (!userObj.isAdmin) {
-        const maxAllowed = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-        if ((userObj.activatedEmails || []).length >= maxAllowed) return jsonResponse(res, 403, { error: 'Limit request habis.' });
-        quotaEntry = 'verify_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex');
-        if (!userObj.activatedEmails) userObj.activatedEmails = [];
-        userObj.activatedEmails.push(quotaEntry);
-        if (userObj.activatedEmails.length >= maxAllowed) userObj.requestExhaustedAt = Date.now();
-        await saveUserToDb(cleanUser, userObj);
-        analyticsQuota(cleanUser, 10);
-      }
-      try {
-        const result = await am.verif(email, verifyUrl);
-        jsonResponse(res, 200, result);
-      } catch (verifyErr) {
-        if (quotaEntry) await refillQuotaIfNeeded(cleanUser, quotaEntry);
-        throw verifyErr;
-      }
+      // Verifikasi magic link GRATIS: tidak memakai / memotong limit request.
+      // Limit request hanya terpakai saat mengirim magic link (/api/magiclink).
+      const result = await am.verif(email, verifyUrl);
+      jsonResponse(res, 200, result);
 
     } else {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
