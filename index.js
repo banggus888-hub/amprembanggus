@@ -120,11 +120,52 @@ async function saveFeatureAccessToDb(settings) {
   await set(ref(db, 'settings/featureAccess'), settings);
 }
 
-function externalJsonGet(url, timeoutMs) {
+// ====== DETEKSI RESPON API: true = berhasil, false = gagal ======
+// Respon asli dari API eksternal TIDAK pernah dikirim ke user. Hanya dicatat di log server.
+// User hanya menerima pesan sukses / gagal yang sudah ditentukan di sini.
+function apiToBool(v) {
+  if (v === true || v === false) return v;
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    if (t === 'true') return true;
+    if (t === 'false') return false;
+  }
+  return null;
+}
+// Mengembalikan true / false jika respon membawa flag eksplisit, atau null jika tidak ada flag.
+function apiExplicitFlag(data) {
+  if (typeof data === 'boolean' || typeof data === 'string') return apiToBool(data);
+  if (data && typeof data === 'object') {
+    const keys = ['status', 'success', 'ok', 'result', 'verified', 'valid'];
+    for (const src of [data, data.data]) {
+      if (src && typeof src === 'object') {
+        for (const k of keys) { const b = apiToBool(src[k]); if (b !== null) return b; }
+      }
+    }
+  }
+  return null;
+}
+function apiIsSuccess(httpStatus, data) {
+  if (!(httpStatus >= 200 && httpStatus < 300)) return false;
+  const flag = apiExplicitFlag(data);
+  return flag === null ? true : flag;
+}
+// Error yang pesannya aman ditampilkan ke user (bukan pesan asli dari API eksternal).
+function safeErr(msg) { return Object.assign(new Error(msg), { isSafe: true }); }
+function publicErr(err, fallback) {
+  const m = (err && err.isSafe && err.message) ? err.message : (fallback || 'Terjadi kesalahan pada layanan, coba lagi nanti');
+  return String(m).replace(/\.+$/, '');
+}
+
+function externalJsonGet(url, timeoutMs, failMsg) {
+  failMsg = failMsg || 'Server sedang bermasalah, coba lagi nanti';
   return new Promise((resolve, reject) => {
     let target;
-    try { target = new URL(url); } catch (e) { return reject(new Error('URL API tidak valid')); }
+    try { target = new URL(url); } catch (e) { console.error('[API] URL tidak valid'); return reject(safeErr(failMsg)); }
+    const label = target.hostname + target.pathname;
     const lib = target.protocol === 'http:' ? http : https;
+    let done = false;
+    const fail = (why) => { if (done) return; done = true; console.error('[API ' + label + '] GAGAL', why); reject(safeErr(failMsg)); };
     const req = lib.request(target, {
       method: 'GET',
       headers: {
@@ -137,16 +178,16 @@ function externalJsonGet(url, timeoutMs) {
       resp.setEncoding('utf8');
       resp.on('data', c => { if (raw.length < 2 * 1024 * 1024) raw += c; });
       resp.on('end', () => {
-        let data = null;
-        try { data = raw ? JSON.parse(raw) : {}; } catch (e) { data = { raw: raw.substring(0, 5000) }; }
-        if (resp.statusCode >= 200 && resp.statusCode < 300) return resolve({ status: resp.statusCode, data });
-        const msg = data && (data.message || data.error || (data.data && data.data.message));
-        reject(new Error(String(msg || ('HTTP ' + resp.statusCode))));
+        if (done) return;
+        let data = null, parsed = true;
+        try { data = raw ? JSON.parse(raw) : {}; } catch (e) { parsed = false; }
+        if (parsed && apiIsSuccess(resp.statusCode, data)) { done = true; return resolve({ status: resp.statusCode, ok: true, data }); }
+        fail('HTTP ' + resp.statusCode + ' ' + raw.substring(0, 300));
       });
-      resp.on('error', reject);
+      resp.on('error', (e) => fail(e && e.message));
     });
-    req.on('timeout', () => req.destroy(new Error('Timeout menghubungi API CapCut')));
-    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Timeout')));
+    req.on('error', (e) => fail(e && e.message));
     req.end();
   });
 }
@@ -354,12 +395,14 @@ async function removeTransactionFromDb(id) { await set(ref(db, `transactions/${i
 
 // ====== HELPER PEMBAYARAN QR OTOMATIS ======
 function qrPayRequest(method, apiPath, bodyObj) {
+  const failMsg = 'Layanan pembayaran sedang bermasalah, coba lagi nanti';
   return new Promise((resolve, reject) => {
     if (!QR_PAY_BASE_URL || QR_PAY_BASE_URL.includes('ISI-BASE-URL')) {
-      return reject(new Error('QR_PAY_BASE_URL belum diisi di index.js / environment variable'));
+      console.error('[QR PAY] QR_PAY_BASE_URL belum diisi di index.js / environment variable');
+      return reject(safeErr(failMsg));
     }
     let target;
-    try { target = new URL(QR_PAY_BASE_URL + apiPath); } catch (e) { return reject(new Error('QR_PAY_BASE_URL tidak valid')); }
+    try { target = new URL(QR_PAY_BASE_URL + apiPath); } catch (e) { console.error('[QR PAY] QR_PAY_BASE_URL tidak valid'); return reject(safeErr(failMsg)); }
     const payload = bodyObj ? JSON.stringify(bodyObj) : null;
     const headers = {
       'Accept': 'application/json',
@@ -367,20 +410,23 @@ function qrPayRequest(method, apiPath, bodyObj) {
     };
     if (payload) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(payload); }
     const lib = target.protocol === 'http:' ? http : https;
+    let done = false;
+    const fail = (why) => { if (done) return; done = true; console.error('[QR PAY] GAGAL', method, apiPath, why); reject(safeErr(failMsg)); };
     const reqApi = lib.request(target, { method, headers, timeout: QR_PAY_TIMEOUT }, (resp) => {
       let raw = '';
       resp.on('data', (c) => { raw += c; });
       resp.on('end', () => {
+        if (done) return;
         let json = null;
         try { json = raw ? JSON.parse(raw) : {}; } catch (e) { json = null; }
-        if (resp.statusCode >= 200 && resp.statusCode < 300 && json) return resolve(json);
-        let msg = json && (json.message || json.error || json.detail);
-        if (msg && typeof msg === 'object') msg = msg.message || JSON.stringify(msg);
-        reject(new Error(msg || ('HTTP ' + resp.statusCode)));
+        // true = berhasil, false = gagal. Respon asli tidak dikirim ke user.
+        if (json && apiIsSuccess(resp.statusCode, json)) { done = true; return resolve(json); }
+        fail('HTTP ' + resp.statusCode + ' ' + raw.substring(0, 300));
       });
+      resp.on('error', (e) => fail(e && e.message));
     });
-    reqApi.on('timeout', () => reqApi.destroy(new Error('Timeout menghubungi API pembayaran')));
-    reqApi.on('error', reject);
+    reqApi.on('timeout', () => reqApi.destroy(new Error('Timeout')));
+    reqApi.on('error', (e) => fail(e && e.message));
     if (payload) reqApi.write(payload);
     reqApi.end();
   });
@@ -950,7 +996,7 @@ async function uploadToPublicHost(buffer, contentType, filename) {
     errors.push('uguu ' + r.status + ' ' + r.body.toString('utf8').substring(0, 80));
   } catch (e) { errors.push('uguu ' + e.message); }
   console.error('[HD] Upload hosting publik gagal:', errors.join(' | '));
-  throw new Error('Gagal menyiapkan gambar. Coba lagi beberapa saat.');
+  throw safeErr('Gagal menyiapkan gambar. Coba lagi beberapa saat.');
 }
 
 async function upscaleImage(input, meta) {
@@ -973,7 +1019,7 @@ async function upscaleImage(input, meta) {
         imageUrl = String(meta.publicBase).replace(/\/+$/, '') + '/hd-tmp/' + tempToken;
       }
     } else if (typeof input === 'string') {
-      if (!/^https?:\/\//i.test(input)) throw new Error('URL gambar tidak valid.');
+      if (!/^https?:\/\//i.test(input)) throw safeErr('URL gambar tidak valid.');
       imageUrl = input;
     } else {
       throw new Error('Input harus berupa URL (string) atau Buffer.');
@@ -994,7 +1040,7 @@ async function upscaleImage(input, meta) {
 
     if (resp.status < 200 || resp.status >= 300) {
       console.error('[HD] Upscale API error', resp.status, resp.body.toString('utf8').substring(0, 300));
-      throw new Error('Server upscale sedang bermasalah. Coba lagi nanti.');
+      throw safeErr('Server upscale sedang bermasalah. Coba lagi nanti.');
     }
 
     const ct = String(resp.headers['content-type'] || '').split(';')[0].toLowerCase();
@@ -1006,6 +1052,11 @@ async function upscaleImage(input, meta) {
     let j;
     try { j = JSON.parse(resp.body.toString('utf8')); } catch (e) { j = null; }
     if (j) {
+      // Deteksi flag respon API: false = gagal
+      if (apiExplicitFlag(j) === false) {
+        console.error('[HD] Upscale API mengembalikan false:', JSON.stringify(j).substring(0, 300));
+        throw safeErr('Upscale gagal. Coba lagi nanti.');
+      }
       const pick = (o) => {
         if (!o) return null;
         if (typeof o === 'string') return o;
@@ -1019,10 +1070,10 @@ async function upscaleImage(input, meta) {
         if (dl2.status >= 200 && dl2.status < 300 && t2) return { buffer: dl2.body, contentType: t2 };
       }
       const msg = j.message || j.error || (j.result && j.result.message);
-      if (msg && typeof msg === 'string') { console.error('[HD] Upscale gagal:', msg.substring(0, 200)); throw new Error('Upscale gagal. Coba lagi nanti.'); }
+      if (msg && typeof msg === 'string') { console.error('[HD] Upscale gagal:', msg.substring(0, 200)); throw safeErr('Upscale gagal. Coba lagi nanti.'); }
     }
 
-    throw new Error('Respon upscale tidak valid');
+    throw safeErr('Upscale gagal. Coba lagi nanti.');
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error));
   } finally {
@@ -1125,8 +1176,8 @@ function amRequest(method, apiPath, query) {
         resolve({ httpStatus: res.statusCode, data });
       });
     });
-    req.on('timeout', () => req.destroy(new Error('Timeout menghubungi API AM')));
-    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Timeout')));
+    req.on('error', (e) => { console.error('[AM API] Koneksi gagal:', e && e.message); reject(safeErr('Tidak dapat terhubung ke server, coba lagi nanti')); });
     req.end();
   });
 }
@@ -1134,41 +1185,21 @@ function amRequest(method, apiPath, query) {
 // Deteksi status dari respon API: true = berhasil, false = gagal.
 // Respon mentah API hanya dicatat di log server dan TIDAK dikirim ke user.
 function amParseOk(r) {
-  const toBool = (v) => {
-    if (v === true || v === false) return v;
-    if (typeof v === 'string') {
-      const t = v.trim().toLowerCase();
-      if (t === 'true') return true;
-      if (t === 'false') return false;
-    }
-    return null;
-  };
-  if (!r || r.httpStatus >= 400) return false;
-  const d = r.data;
-  if (typeof d === 'boolean' || typeof d === 'string') { const b = toBool(d); if (b !== null) return b; }
-  if (d && typeof d === 'object') {
-    const keys = ['status', 'success', 'ok', 'result', 'verified', 'valid'];
-    for (const src of [d, d.data]) {
-      if (src && typeof src === 'object') {
-        for (const k of keys) { const b = toBool(src[k]); if (b !== null) return b; }
-      }
-    }
-  }
-  return r.httpStatus >= 200 && r.httpStatus < 300;
+  return !!r && apiIsSuccess(r.httpStatus, r.data);
 }
 
 function amCheck(r, failMsg) {
   const ok = amParseOk(r);
   if (!ok) {
     console.error('[AM API] GAGAL', r && r.httpStatus, JSON.stringify(r && r.data).substring(0, 300));
-    throw new Error(failMsg);
+    throw safeErr(failMsg);
   }
   return { ok: true };
 }
 
 const am = {
   async magiclink(email) {
-    if (!email || !email.includes("@") || !email.includes(".")) throw new Error("Email tidak valid.");
+    if (!email || !email.includes("@") || !email.includes(".")) throw safeErr("Email tidak valid.");
     email = String(email).trim();
     const r = await amRequest('GET', '/tools/amprem/verif/email', { email });
     return amCheck(r, 'Magic link gagal dikirim.');
@@ -2899,7 +2930,7 @@ async function handleCapcutPro() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'CapCut Pro gagal diproses');
-    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:11px;white-space:pre-wrap;word-break:break-word;">' + escapeHtml(JSON.stringify(data.result, null, 2)) + '</div>';
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">✅ ' + escapeHtml(data.message || 'Berhasil diproses.') + '</div>';
     result.classList.remove('hide');
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
     showToast('CapCut Pro berhasil diproses!', 'success');
@@ -2941,7 +2972,7 @@ async function handleNglSpam() {
     const res = await fetch(url);
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'NGL Spam gagal diproses');
-    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:11px;white-space:pre-wrap;word-break:break-word;">' + escapeHtml(JSON.stringify(data.result, null, 2)) + '</div>';
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">✅ ' + escapeHtml(data.message || 'Berhasil diproses.') + '</div>';
     result.classList.remove('hide');
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
     showToast('NGL Spam berhasil diproses!', 'success');
@@ -5227,15 +5258,15 @@ const server = http.createServer(async (req, res) => {
       try {
         const referral = String(parsedUrl.searchParams.get('referral') || 'referral').trim() || 'referral';
         const apiUrl = CAPCUT_API_URL + '?referral=' + encodeURIComponent(referral) + '&apikey=' + encodeURIComponent(CAPCUT_API_KEY);
-        const apiResp = await externalJsonGet(apiUrl, 120000);
+        await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
         const u = await getUserFromDb(username);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
-        jsonResponse(res, 200, { success:true, result:apiResp.data, quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+        jsonResponse(res, 200, { success:true, message:'CapCut Pro berhasil diproses.', quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
       } catch (apiErr) {
         let refilled = false;
         try { refilled = await refillQuotaIfNeeded(username, quota.quotaEntry); } catch (e) {}
-        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'CapCut Pro gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'CapCut Pro gagal: ' + apiErr.message });
+        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'CapCut Pro gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.' : 'CapCut Pro gagal: ' + publicErr(apiErr) });
       }
 
     } else if (parsedUrl.pathname === '/api/ngl-spam' && req.method === 'GET') {
@@ -5254,15 +5285,15 @@ const server = http.createServer(async (req, res) => {
       if (!message) { try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch(e) {} return jsonResponse(res, 400, { success:false, message:'Message wajib diisi.' }); }
       try {
         const apiUrl = NGL_API_URL + '?username=' + encodeURIComponent(targetUsername) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count) + '&apikey=' + encodeURIComponent(NGL_API_KEY);
-        const apiResp = await externalJsonGet(apiUrl, 120000);
+        await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
         const u = await getUserFromDb(requester);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
-        jsonResponse(res, 200, { success:true, result:apiResp.data, quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+        jsonResponse(res, 200, { success:true, message:'NGL Spam berhasil diproses.', quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
       } catch (apiErr) {
         let refilled = false;
         try { refilled = await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
-        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'NGL Spam gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'NGL Spam gagal: ' + apiErr.message });
+        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'NGL Spam gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.' : 'NGL Spam gagal: ' + publicErr(apiErr) });
       }
 
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
@@ -5329,7 +5360,8 @@ const server = http.createServer(async (req, res) => {
         if (!userObj.isAdmin && !isVipActive) refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
         const refreshedUser = await getUserFromDb(cleanUser);
         const refreshedUsed = refreshedUser && refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
-        const errMsg = (upErr && upErr.message) ? upErr.message : String(upErr);
+        console.error('[HD] Gagal:', upErr && upErr.message);
+        const errMsg = publicErr(upErr, 'Proses HD gagal, coba lagi nanti');
         return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD gagal: ' + errMsg + '. Limit Request dikembalikan.' : 'HD gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
       }
 
@@ -5383,9 +5415,9 @@ const server = http.createServer(async (req, res) => {
         });
         invoice = normalizeQrInvoice(raw);
       } catch (apiErr) {
-        return jsonResponse(res, 502, { success: false, message: 'Gagal membuat QR: ' + apiErr.message });
+        return jsonResponse(res, 502, { success: false, message: 'Gagal membuat QR: ' + publicErr(apiErr, 'Layanan pembayaran sedang bermasalah, coba lagi nanti') });
       }
-      if (!invoice.id) return jsonResponse(res, 502, { success: false, message: 'Respons API pembayaran tidak berisi ID invoice.' });
+      if (!invoice.id) { console.error('[QR PAY] Respon invoice tidak berisi ID'); return jsonResponse(res, 502, { success: false, message: 'Gagal membuat QR. Coba lagi nanti.' }); }
       invoice = await qrEnrichInvoice(invoice);
       if (!invoice.qrImage && !invoice.qrString) return jsonResponse(res, 502, { success: false, message: 'QR belum tersedia dari penyedia pembayaran. Silakan coba lagi.' });
       const newTrx = {
@@ -5438,7 +5470,7 @@ const server = http.createServer(async (req, res) => {
         }
         jsonResponse(res, 200, { success: true, status: 'pending' });
       } catch (apiErr) {
-        jsonResponse(res, 200, { success: true, status: 'pending', warning: apiErr.message });
+        jsonResponse(res, 200, { success: true, status: 'pending', warning: true });
       }
 
     } else if (parsedUrl.pathname === '/api/qris/open' && req.method === 'GET') {
@@ -6109,7 +6141,7 @@ const server = http.createServer(async (req, res) => {
         const refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
         const refreshedUser = await getUserFromDb(cleanUser);
         const refreshedUsed = refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
-        jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Generate gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'Generate gagal: ' + apiErr.message, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota: (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0) } });
+        jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Generate gagal: ' + publicErr(apiErr, 'Magic link gagal dikirim') + '. Limit Request dikembalikan.' : 'Generate gagal: ' + publicErr(apiErr, 'Magic link gagal dikirim'), quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota: (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0) } });
       }
 
     } else if (parsedUrl.pathname === '/api/verif' && req.method === 'POST') {
@@ -6128,7 +6160,7 @@ const server = http.createServer(async (req, res) => {
         await am.verif(email, verifyUrl);
         jsonResponse(res, 200, { success: true, message: 'Verifikasi berhasil!' });
       } catch (apiErr) {
-        jsonResponse(res, 200, { success: false, error: apiErr.message || 'Verifikasi gagal.' });
+        jsonResponse(res, 200, { success: false, error: publicErr(apiErr, 'Verifikasi gagal') });
       }
 
     } else {
