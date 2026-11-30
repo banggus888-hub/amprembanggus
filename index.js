@@ -66,6 +66,110 @@ function isAdminPinValid(pin) {
 const BONUS_EXPIRY_MS = Number.MAX_SAFE_INTEGER; // bonus request dari redeem tidak kedaluwarsa
 const BASE_QUOTA = 2;
 
+// ====== FITUR CAPCUT PRO ======
+// API key dapat dipindahkan ke environment variable CAPCUT_API_KEY untuk keamanan.
+const CAPCUT_API_URL = 'https://api.izzxd.my.id/api/tools/capcut-pro';
+const CAPCUT_API_KEY = String(process.env.CAPCUT_API_KEY || 'izzxd-i3fvfjr');
+const NGL_API_URL = 'https://api.izzxd.my.id/api/tools/ngl-spam';
+const NGL_API_KEY = String(process.env.NGL_API_KEY || 'izzxd-i3fvfjr');
+const FEATURE_ACCESS_DEFAULTS = {
+  generator: { enabled: true, vipOnly: false },
+  hdfoto: { enabled: true, vipOnly: false },
+  capcutPro: { enabled: true, vipOnly: false },
+  nglSpam: { enabled: true, vipOnly: false },
+  orders: { enabled: true, vipOnly: false },
+  vipshop: { enabled: true, vipOnly: false },
+  chat: { enabled: true, vipOnly: false },
+  profile: { enabled: true, vipOnly: false },
+  announcement: { enabled: true, vipOnly: false },
+  request: { enabled: true, vipOnly: false },
+  contact: { enabled: true, vipOnly: false }
+};
+function getFeatureAccessDefaults() { return JSON.parse(JSON.stringify(FEATURE_ACCESS_DEFAULTS)); }
+async function getFeatureAccessFromDb() {
+  const snapshot = await get(child(ref(db), 'settings/featureAccess'));
+  const saved = snapshot.exists() ? snapshot.val() : {};
+  const defaults = getFeatureAccessDefaults();
+  Object.keys(defaults).forEach(id => {
+    const item = saved && saved[id] ? saved[id] : {};
+    defaults[id] = { enabled: item.enabled !== undefined ? !!item.enabled : defaults[id].enabled, vipOnly: item.vipOnly !== undefined ? !!item.vipOnly : defaults[id].vipOnly };
+  });
+  return defaults;
+}
+async function checkFeatureAccessForUser(username, featureId) {
+  const access = await getFeatureAccessFromDb();
+  const feature = access[featureId] || { enabled: false, vipOnly: false };
+  const userObj = await getUserFromDb(String(username || '').toLowerCase());
+  if (!userObj) throw Object.assign(new Error('User tidak valid!'), { statusCode: 403 });
+  const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+  const totalQuota = Number(userObj.baseQuota || BASE_QUOTA) + Number(userObj.bonusQuota || 0);
+  const isVipActive = !!(userObj.isVipAccount && usedQuota < totalQuota);
+  if (!feature.enabled && !userObj.isAdmin) throw Object.assign(new Error('Fitur sedang dinonaktifkan admin.'), { statusCode: 403 });
+  if (feature.vipOnly && !isVipActive && !userObj.isAdmin) throw Object.assign(new Error('Fitur ini khusus user VIP.'), { statusCode: 403 });
+  return { userObj, feature, isVipActive, usedQuota, totalQuota };
+}
+
+async function saveFeatureAccessToDb(settings) {
+  await set(ref(db, 'settings/featureAccess'), settings);
+}
+
+function externalJsonGet(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try { target = new URL(url); } catch (e) { return reject(new Error('URL API tidak valid')); }
+    const lib = target.protocol === 'http:' ? http : https;
+    const req = lib.request(target, {
+      method: 'GET',
+      headers: {
+        'Accept': 'application/json, text/plain, */*',
+        'User-Agent': AM_UA || 'Mozilla/5.0'
+      },
+      timeout: timeoutMs || 60000
+    }, (resp) => {
+      let raw = '';
+      resp.setEncoding('utf8');
+      resp.on('data', c => { if (raw.length < 2 * 1024 * 1024) raw += c; });
+      resp.on('end', () => {
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : {}; } catch (e) { data = { raw: raw.substring(0, 5000) }; }
+        if (resp.statusCode >= 200 && resp.statusCode < 300) return resolve({ status: resp.statusCode, data });
+        const msg = data && (data.message || data.error || (data.data && data.data.message));
+        reject(new Error(String(msg || ('HTTP ' + resp.statusCode))));
+      });
+      resp.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('Timeout menghubungi API CapCut')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function consumeFeatureQuota(username, featureId) {
+  const cleanUser = String(username || '').toLowerCase();
+  await checkAndExpireBonusQuota(cleanUser);
+  const userObj = await getUserFromDb(cleanUser);
+  if (!userObj) throw Object.assign(new Error('User tidak valid!'), { statusCode: 403 });
+  const access = await getFeatureAccessFromDb();
+  const feature = access[featureId] || { enabled: false, vipOnly: false };
+  if (!feature.enabled && !userObj.isAdmin) throw Object.assign(new Error('Fitur sedang dinonaktifkan admin.'), { statusCode: 403 });
+  const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+  const totalQuota = Number(userObj.baseQuota || BASE_QUOTA) + Number(userObj.bonusQuota || 0);
+  const isVipActive = !!(userObj.isVipAccount && usedQuota < totalQuota);
+  if (feature.vipOnly && !isVipActive && !userObj.isAdmin) throw Object.assign(new Error('Fitur ini khusus user VIP.'), { statusCode: 403 });
+  if (!userObj.isAdmin && usedQuota >= totalQuota) throw Object.assign(new Error('Limit request habis!'), { statusCode: 403 });
+  const quotaEntry = featureId + '_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+  if (!userObj.isAdmin) {
+    if (!userObj.activatedEmails) userObj.activatedEmails = [];
+    userObj.activatedEmails.push(quotaEntry);
+    if (userObj.activatedEmails.length >= totalQuota) userObj.requestExhaustedAt = Date.now();
+    if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = Date.now(); userObj.bonusGrantedAt = userObj.bonusGrantedAt || Date.now(); }
+    await saveUserToDb(cleanUser, userObj);
+    analyticsQuota(cleanUser, 10);
+  }
+  return { userObj, quotaEntry, isVipActive, usedQuota: userObj.activatedEmails ? userObj.activatedEmails.length : usedQuota, totalQuota };
+}
+
+
 // ====== KONFIGURASI CHAT GLOBAL ======
 // Pesan chat TIDAK dihapus otomatis. Batas di bawah hanya membatasi jumlah pesan terbaru yang dikirim ke browser (data di database tetap utuh).
 const CHAT_MAX_RETURN = 1000;
@@ -787,16 +891,80 @@ function sniffImageType(buf) {
   return null;
 }
 
+// Cek apakah host bersifat lokal/internal (tidak bisa diakses API upscale dari internet)
+function isPrivateOrLocalBase(base) {
+  try {
+    const h = new URL(base).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
+    if (!h.includes('.') && !h.includes(':')) return true;            // hostname tanpa titik (mis. nama container)
+    if (/\.(local|internal|lan|home|localdomain)$/.test(h)) return true;
+    const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (m) {
+      const o1 = +m[1], o2 = +m[2];
+      if (o1 === 10 || o1 === 127 || o1 === 0) return true;
+      if (o1 === 169 && o2 === 254) return true;
+      if (o1 === 172 && o2 >= 16 && o2 <= 31) return true;
+      if (o1 === 192 && o2 === 168) return true;
+      if (o1 === 100 && o2 >= 64 && o2 <= 127) return true;           // CGNAT
+    }
+    if (/^(fc|fd|fe80)/.test(h)) return true;
+    return false;
+  } catch (e) { return true; }
+}
+
+// Unggah gambar ke hosting publik sementara -> URL publik yang bisa dibaca API upscale
+async function uploadToPublicHost(buffer, contentType, filename) {
+  const mkMultipart = (fields, fileField) => {
+    const boundary = '----amboundary' + crypto.randomBytes(12).toString('hex');
+    const parts = [];
+    Object.keys(fields).forEach(k => parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + fields[k] + '\r\n')));
+    parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + fileField + '"; filename="' + filename + '"\r\nContent-Type: ' + contentType + '\r\n\r\n'));
+    parts.push(buffer);
+    parts.push(Buffer.from('\r\n--' + boundary + '--\r\n'));
+    const body = Buffer.concat(parts);
+    return { body, headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary, 'Content-Length': body.length, 'User-Agent': AM_UA, 'Accept': '*/*' } };
+  };
+  const errors = [];
+  // 1) catbox.moe
+  try {
+    const m = mkMultipart({ reqtype: 'fileupload' }, 'fileToUpload');
+    const r = await httpRequestBuffer('https://catbox.moe/user/api.php', { method: 'POST', headers: m.headers, body: m.body, timeout: 60000 }, 0);
+    const t = r.body.toString('utf8').trim();
+    if (r.status >= 200 && r.status < 300 && /^https?:\/\//i.test(t)) return t;
+    errors.push('catbox ' + r.status + ' ' + t.substring(0, 80));
+  } catch (e) { errors.push('catbox ' + e.message); }
+  // 2) uguu.se
+  try {
+    const m = mkMultipart({}, 'files[]');
+    const r = await httpRequestBuffer('https://uguu.se/upload', { method: 'POST', headers: m.headers, body: m.body, timeout: 60000 }, 0);
+    let j = null; try { j = JSON.parse(r.body.toString('utf8')); } catch (e) {}
+    const u = j && j.files && j.files[0] && j.files[0].url;
+    if (r.status >= 200 && r.status < 300 && u && /^https?:\/\//i.test(u)) return u;
+    errors.push('uguu ' + r.status + ' ' + r.body.toString('utf8').substring(0, 80));
+  } catch (e) { errors.push('uguu ' + e.message); }
+  console.error('[HD] Upload hosting publik gagal:', errors.join(' | '));
+  throw new Error('Gagal menyiapkan gambar. Coba lagi beberapa saat.');
+}
+
 async function upscaleImage(input, meta) {
   let tempToken = null;
   try {
     meta = meta || {};
     let imageUrl;
+    let publicUploaded = false;
+    const bufInput = Buffer.isBuffer(input) ? input : null;
+    const bufType = bufInput ? (meta.contentType || sniffImageType(bufInput) || 'image/jpeg') : null;
+    const bufName = meta.filename || 'image.jpg';
 
-    if (Buffer.isBuffer(input)) {
-      if (!meta.publicBase) throw new Error('Base URL publik server tidak tersedia.');
-      tempToken = hdTempStore(input, meta.contentType || sniffImageType(input) || 'image/jpeg');
-      imageUrl = String(meta.publicBase).replace(/\/+$/, '') + '/hd-tmp/' + tempToken;
+    if (bufInput) {
+      if (!meta.publicBase || isPrivateOrLocalBase(meta.publicBase)) {
+        // Host server lokal/internal -> API upscale menolak. Pakai hosting publik.
+        imageUrl = await uploadToPublicHost(bufInput, bufType, bufName);
+        publicUploaded = true;
+      } else {
+        tempToken = hdTempStore(bufInput, bufType);
+        imageUrl = String(meta.publicBase).replace(/\/+$/, '') + '/hd-tmp/' + tempToken;
+      }
     } else if (typeof input === 'string') {
       if (!/^https?:\/\//i.test(input)) throw new Error('URL gambar tidak valid.');
       imageUrl = input;
@@ -805,12 +973,21 @@ async function upscaleImage(input, meta) {
     }
 
     const resolusi = meta.resolusi || UPSCALE_RESOLUSI;
-    const apiUrl = UPSCALE_ENDPOINT + '?url=' + encodeURIComponent(imageUrl) + '&resolusi=' + encodeURIComponent(resolusi);
+    const callApi = (u) => httpRequestBuffer(UPSCALE_ENDPOINT + '?url=' + encodeURIComponent(u) + '&resolusi=' + encodeURIComponent(resolusi), { method: 'GET', headers: { 'Accept': '*/*' }, timeout: 180000 }, 3);
 
-    const resp = await httpRequestBuffer(apiUrl, { method: 'GET', headers: { 'Accept': '*/*' }, timeout: 180000 }, 3);
+    let resp = await callApi(imageUrl);
+
+    // Jika API menolak karena host internal/lokal, ulangi lewat hosting publik
+    if ((resp.status < 200 || resp.status >= 300) && bufInput && !publicUploaded &&
+        /internal|lokal|local|private|tidak diizinkan|not allowed/i.test(resp.body.toString('utf8'))) {
+      imageUrl = await uploadToPublicHost(bufInput, bufType, bufName);
+      publicUploaded = true;
+      resp = await callApi(imageUrl);
+    }
 
     if (resp.status < 200 || resp.status >= 300) {
-      throw new Error('Server upscale error (HTTP ' + resp.status + '): ' + resp.body.toString('utf8').substring(0, 200));
+      console.error('[HD] Upscale API error', resp.status, resp.body.toString('utf8').substring(0, 300));
+      throw new Error('Server upscale sedang bermasalah. Coba lagi nanti.');
     }
 
     const ct = String(resp.headers['content-type'] || '').split(';')[0].toLowerCase();
@@ -835,7 +1012,7 @@ async function upscaleImage(input, meta) {
         if (dl2.status >= 200 && dl2.status < 300 && t2) return { buffer: dl2.body, contentType: t2 };
       }
       const msg = j.message || j.error || (j.result && j.result.message);
-      if (msg && typeof msg === 'string') throw new Error('Upscale gagal: ' + msg.substring(0, 150));
+      if (msg && typeof msg === 'string') { console.error('[HD] Upscale gagal:', msg.substring(0, 200)); throw new Error('Upscale gagal. Coba lagi nanti.'); }
     }
 
     throw new Error('Respon upscale tidak valid');
@@ -876,209 +1053,6 @@ async function refillQuotaIfNeeded(username, quotaEntry) {
     console.error('[QUOTA REFILL] Error:', e.message);
     return false;
   }
-}
-
-// ==========================================
-// TEMP MAIL (temp-mail.app) — memakai limit request yang sama dengan fitur lain
-// ==========================================
-// - Generate email baru  : -1 limit request (dikembalikan otomatis jika gagal)
-// - Lihat inbox / riwayat: gratis (tidak memakai limit request)
-// - Setiap user punya sesi temp-mail sendiri (visitorId + cookie terpisah)
-// - Riwayat email + pesan terakhir disimpan di Firebase: tempmail/{username}/...
-const TEMPMAIL_BASE = 'https://temp-mail.app';
-const TEMPMAIL_EXPIRE_MIN = 1440;
-const TEMPMAIL_MAX_HISTORY = 50;
-const TEMPMAIL_MAX_MESSAGES = 50;
-const TEMPMAIL_MAX_CONTENT = 20000;
-const TEMPMAIL_REFRESH_COOLDOWN_MS = 3000;
-const TEMPMAIL_TIMEOUT_MS = 20 * 1000;
-let tempMailCheerio = null;
-try { tempMailCheerio = require('cheerio'); } catch (e) { tempMailCheerio = null; }
-const tempMailLocks = new Set();
-const tempMailLastRefresh = new Map();
-const tempMailCurrentCache = new Map();
-
-function tempMailApi(session, apiPath, params) {
-  const urlObj = new URL(TEMPMAIL_BASE + apiPath);
-  Object.keys(params || {}).forEach(k => urlObj.searchParams.append(k, params[k]));
-  return new Promise((resolve, reject) => {
-    const headers = {
-      'Accept': '*/*',
-      'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36',
-      'Cache-Control': 'no-cache',
-      'Visitor-Id': session.visitorId
-    };
-    if (session.cookie) headers['Cookie'] = session.cookie;
-    const req = https.request({ hostname: urlObj.hostname, path: urlObj.pathname + urlObj.search, method: 'GET', headers }, (res) => {
-      const setCookie = res.headers['set-cookie'];
-      if (setCookie && setCookie.length) {
-        const jar = {};
-        String(session.cookie || '').split(';').forEach(part => { const i = part.indexOf('='); if (i > 0) jar[part.slice(0, i).trim()] = part.slice(i + 1).trim(); });
-        setCookie.forEach(c => { const pair = String(c).split(';')[0]; const i = pair.indexOf('='); if (i > 0) jar[pair.slice(0, i).trim()] = pair.slice(i + 1).trim(); });
-        session.cookie = Object.keys(jar).map(k => k + '=' + jar[k]).join('; ');
-      }
-      let data = '';
-      res.on('data', chunk => {
-        data += chunk;
-        if (data.length > 5 * 1024 * 1024) req.destroy(new Error('Respons temp mail terlalu besar'));
-      });
-      res.on('end', () => {
-        if (res.statusCode < 200 || res.statusCode >= 300) return reject(new Error('Temp mail HTTP ' + res.statusCode));
-        try { resolve(JSON.parse(data)); } catch (e) { reject(new Error('Respons temp mail tidak valid')); }
-      });
-    });
-    req.setTimeout(TEMPMAIL_TIMEOUT_MS, () => req.destroy(new Error('Temp mail timeout')));
-    req.on('error', reject);
-    req.end();
-  });
-}
-
-function tempMailParseContent(htmlString) {
-  if (!htmlString) return { clean_text: '', links: [] };
-  const raw = String(htmlString);
-  let text = '';
-  let links = [];
-  if (tempMailCheerio) {
-    const $ = tempMailCheerio.load(raw);
-    $('a[href]').each((i, elem) => {
-      const href = $(elem).attr('href');
-      if (href && (href.startsWith('http://') || href.startsWith('https://'))) links.push(href);
-    });
-    $('script, style').remove();
-    text = $('body').text().replace(/\n\s*\n/g, '\n').trim();
-  } else {
-    const re = /href\s*=\s*["']([^"']+)["']/gi;
-    let m;
-    while ((m = re.exec(raw))) { const u = m[1].replace(/&amp;/g, '&'); if (/^https?:\/\//i.test(u)) links.push(u); }
-    text = raw
-      .replace(/<(script|style)[\s\S]*?<\/\1>/gi, '')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
-      .replace(/\n\s*\n/g, '\n').trim();
-  }
-  const alightMagicLinks = extractAlightLinks(text + '\n' + raw);
-  links = Array.from(new Set(links.concat(alightMagicLinks))).slice(0, 30);
-  return { clean_text: text.substring(0, TEMPMAIL_MAX_CONTENT), links, alight_magic_links: alightMagicLinks };
-}
-
-const TEMPMAIL_MAX_HTML = 60000;
-// Membersihkan HTML email agar aman ditampilkan (tanpa script/form/iframe/event handler) tetapi tetap utuh seperti aslinya.
-function tempMailSanitizeHtml(rawInput) {
-  let raw = String(rawInput || '');
-  if (!raw.trim()) return '';
-  if (!/<[a-z][\s\S]*>/i.test(raw)) {
-    // Email teks biasa -> ubah jadi HTML sederhana, URL & alamat email dibuat bisa diklik
-    const esc = raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const linked = esc
-      .replace(/(https?:\/\/[^\s<]+)/gi, '<a href="$1">$1</a>')
-      .replace(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, '<a href="mailto:$1">$1</a>');
-    return '<div style="white-space:pre-wrap">' + linked + '</div>';
-  }
-  const bodyMatch = raw.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-  if (bodyMatch) raw = bodyMatch[1];
-  raw = raw
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(script|iframe|object|embed|form|noscript|applet|frame|frameset|meta|link|base|title|head)\b[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<(script|iframe|object|embed|form|noscript|applet|frame|frameset|meta|link|base|input|button|textarea|select)\b[^>]*>/gi, '')
-    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s(href|src|action|formaction|xlink:href)\s*=\s*("|')?\s*(javascript|vbscript|data:text\/html)[^"'>\s]*("|')?/gi, ' $1="#"')
-    .replace(/expression\s*\(|javascript\s*:/gi, '');
-  return raw.trim();
-}
-
-function tempMailNormalizeMessage(msg) {
-  const parsed = tempMailParseContent(msg && msg.content);
-  const from = String((msg && (msg.fromName || msg.fromAddress)) || '');
-  const subject = String((msg && msg.subject) || '');
-  const dateVal = msg && (typeof msg.date === 'number' || typeof msg.date === 'string') ? msg.date : '';
-  const id = (msg && msg.id !== undefined && msg.id !== null && String(msg.id) !== '')
-    ? String(msg.id)
-    : crypto.createHash('md5').update(from + '|' + subject + '|' + String(dateVal)).digest('hex');
-  let htmlContent = tempMailSanitizeHtml(msg && msg.content);
-  if (htmlContent.length > TEMPMAIL_MAX_HTML) htmlContent = ''; // terlalu besar: tampilkan versi teks saja
-  return {
-    id,
-    from,
-    fromAddress: String((msg && msg.fromAddress) || ''),
-    subject,
-    date: dateVal,
-    preview: String((msg && msg.preview) || '').substring(0, 300),
-    clean_content: parsed.clean_text,
-    html_content: htmlContent,
-    extracted_links: parsed.links
-  };
-}
-
-async function tempMailCreateAddress() {
-  const session = { cookie: '', visitorId: crypto.randomUUID() };
-  const addrRes = await tempMailApi(session, '/api/mail/address', { refresh: 'true', expire: String(TEMPMAIL_EXPIRE_MIN), part: 'main' });
-  if (!addrRes || !addrRes.address) throw new Error('Gagal generate email');
-  return { session, address: String(addrRes.address) };
-}
-
-async function tempMailFetchInbox(session) {
-  const inboxRes = await tempMailApi(session, '/api/mail/list', { part: 'main' });
-  const list = Array.isArray(inboxRes && inboxRes.message) ? inboxRes.message : [];
-  return list.slice(0, TEMPMAIL_MAX_MESSAGES).map(tempMailNormalizeMessage);
-}
-
-function tempMailMerge(stored, fetched) {
-  const seen = new Set();
-  const out = [];
-  (fetched || []).concat(stored || []).forEach(m => {
-    const k = String(m.id);
-    if (seen.has(k)) return;
-    seen.add(k);
-    out.push(m);
-  });
-  return out.slice(0, TEMPMAIL_MAX_MESSAGES);
-}
-
-async function tempMailGetCurrent(username) {
-  if (tempMailCurrentCache.has(username)) return tempMailCurrentCache.get(username);
-  const snap = await get(child(ref(db), 'tempmail/' + username + '/current'));
-  const cur = snap.exists() ? snap.val() : null;
-  if (cur) tempMailCurrentCache.set(username, cur);
-  return cur;
-}
-async function tempMailSetCurrent(username, cur) {
-  tempMailCurrentCache.set(username, cur);
-  await set(ref(db, 'tempmail/' + username + '/current'), cur);
-}
-async function tempMailGetEntry(username, id) {
-  const snap = await get(child(ref(db), 'tempmail/' + username + '/history/' + id));
-  return snap.exists() ? snap.val() : null;
-}
-async function tempMailSaveEntry(username, entry) {
-  await set(ref(db, 'tempmail/' + username + '/history/' + entry.id), entry);
-}
-async function tempMailListHistory(username) {
-  const snap = await get(child(ref(db), 'tempmail/' + username + '/history'));
-  const all = snap.exists() ? Object.values(snap.val()) : [];
-  return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-}
-async function tempMailTrimHistory(username) {
-  try {
-    const all = await tempMailListHistory(username);
-    if (all.length > TEMPMAIL_MAX_HISTORY) {
-      for (const old of all.slice(TEMPMAIL_MAX_HISTORY)) await remove(ref(db, 'tempmail/' + username + '/history/' + old.id));
-    }
-  } catch (e) { console.error('[TEMPMAIL] trim error:', e.message); }
-}
-function tempMailPublicEntry(entry, currentId) {
-  return {
-    id: entry.id,
-    address: entry.address,
-    createdAt: entry.createdAt || 0,
-    expiresAt: entry.expiresAt || 0,
-    orderId: entry.orderId || '',
-    messageCount: entry.messageCount || 0,
-    lastChecked: entry.lastChecked || 0,
-    isCurrent: !!currentId && entry.id === currentId,
-    expired: Date.now() > (entry.expiresAt || 0)
-  };
 }
 
 async function initAdmin() {
@@ -1123,21 +1097,16 @@ setInterval(async () => {
 // ====== ALIGHT MOTION API ======
 const AM_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36';
 
-// Request manual (https bawaan Node) supaya GET bisa membawa body '{}' persis seperti curl
-function amRequest(method, apiPath, query, bodyObj) {
+// Request GET ke API varhad.me (setara: curl -X GET "<url>" -H "Accept: application/json")
+const AM_API_BASE = 'https://api.varhad.me';
+function amRequest(method, apiPath, query) {
   return new Promise((resolve, reject) => {
-    const u = new URL(config.base + apiPath);
+    const u = new URL(AM_API_BASE + apiPath);
     if (query) Object.keys(query).forEach(k => u.searchParams.set(k, query[k]));
-    const payload = Buffer.from(JSON.stringify(bodyObj || {}));
     const req = https.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || 443,
       path: u.pathname + u.search, method,
-      headers: {
-        'User-Agent': AM_UA,
-        'Content-Type': 'application/json',
-        'Content-Length': payload.length,
-        'X-apikey': config.kyzznekooApiKey
-      },
+      headers: { 'Accept': 'application/json' },
       timeout: 60000
     }, (res) => {
       const chunks = [];
@@ -1151,59 +1120,59 @@ function amRequest(method, apiPath, query, bodyObj) {
     });
     req.on('timeout', () => req.destroy(new Error('Timeout menghubungi API AM')));
     req.on('error', reject);
-    req.write(payload);
     req.end();
   });
 }
 
-function amCheck(r) {
+// Deteksi status dari respon API: true = berhasil, false = gagal.
+// Respon mentah API hanya dicatat di log server dan TIDAK dikirim ke user.
+function amParseOk(r) {
+  const toBool = (v) => {
+    if (v === true || v === false) return v;
+    if (typeof v === 'string') {
+      const t = v.trim().toLowerCase();
+      if (t === 'true') return true;
+      if (t === 'false') return false;
+    }
+    return null;
+  };
+  if (!r || r.httpStatus >= 400) return false;
   const d = r.data;
-  if (r.httpStatus >= 400 || !d || d.status === false) {
-    const msg = (d && d.data && d.data.message) || (d && d.message) || ('HTTP ' + r.httpStatus);
-    console.error('[AM API]', r.httpStatus, JSON.stringify(d).substring(0, 300));
-    throw new Error(msg);
+  if (typeof d === 'boolean' || typeof d === 'string') { const b = toBool(d); if (b !== null) return b; }
+  if (d && typeof d === 'object') {
+    const keys = ['status', 'success', 'ok', 'result', 'verified', 'valid'];
+    for (const src of [d, d.data]) {
+      if (src && typeof src === 'object') {
+        for (const k of keys) { const b = toBool(src[k]); if (b !== null) return b; }
+      }
+    }
   }
-  return d;
+  return r.httpStatus >= 200 && r.httpStatus < 300;
+}
+
+function amCheck(r, failMsg) {
+  const ok = amParseOk(r);
+  if (!ok) {
+    console.error('[AM API] GAGAL', r && r.httpStatus, JSON.stringify(r && r.data).substring(0, 300));
+    throw new Error(failMsg);
+  }
+  return { ok: true };
 }
 
 const am = {
   async magiclink(email) {
-    if (!email || !email.includes("@") || !email.includes(".")) throw new Error("Invalid email.");
+    if (!email || !email.includes("@") || !email.includes(".")) throw new Error("Email tidak valid.");
     email = String(email).trim();
-    const r = await amRequest('GET', '/api/alightmotion/v5/magiclink', { email }, {});
-    return amCheck(r);
+    const r = await amRequest('GET', '/tools/amprem/verif/email', { email });
+    return amCheck(r, 'Magic link gagal dikirim.');
   },
   async verif(email, url) {
-    const r = await amRequest('POST', '/api/alightmotion/v5/premium', null, { email, url });
-    return amCheck(r);
+    email = String(email || '').trim();
+    url = String(url || '').trim();
+    const r = await amRequest('GET', '/tools/amprem/verif/link', { email, link: url });
+    return amCheck(r, 'Verifikasi gagal.');
   }
 };
-
-// ==========================================
-// API KEY (HD Foto & Temp Mail)
-// ==========================================
-// - Satu key aktif per akun. Membuat key baru otomatis mematikan key lama.
-// - Database hanya menyimpan hash key: apiKeys/{hash} = { username, statistik }
-// - Limit Request API = limit request akun (sama dengan fitur web). Gagal = limit request dikembalikan.
-const API_CREATOR = 'Banggus';
-const API_KEY_PREFIX = 'bgs_';
-const apiUserQueues = new Map();
-
-// Antrean per user supaya request bersamaan tidak bisa menembus limit request
-function apiWithLock(username, task) {
-  const prev = apiUserQueues.get(username) || Promise.resolve();
-  const next = prev.then(task, task);
-  const tail = next.catch(() => {});
-  apiUserQueues.set(username, tail);
-  tail.then(() => { if (apiUserQueues.get(username) === tail) apiUserQueues.delete(username); });
-  return next;
-}
-
-async function apiGetKeyRecord(hash) {
-  const snap = await get(child(ref(db), 'apiKeys/' + hash));
-  return snap.exists() ? snap.val() : null;
-}
-async function apiSaveKeyRecord(hash, data) { await set(ref(db, 'apiKeys/' + hash), data); }
 
 // 1 poin limit di database = 10 request. Semua angka limit dibaca langsung dari data akun user di database.
 function userRequestStats(userObj) {
@@ -1221,228 +1190,6 @@ function userRequestStats(userObj) {
   };
 }
 
-function apiQuotaInfo(userObj) {
-  const unlimited = !!userObj.isAdmin;
-  const s = userRequestStats(userObj);
-  return { unlimited, used: s.usedRequests, total: s.totalRequests, remaining: s.remainingRequests, usedRequests: s.usedRequests, totalRequests: s.totalRequests, remainingRequests: s.remainingRequests, unit: 'request' };
-}
-
-async function apiLoadUser(username) {
-  await checkAndExpireBonusQuota(username);
-  const userObj = await getUserFromDb(username);
-  if (!userObj) return null;
-  const now = Date.now();
-  const usedUnits = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
-  const maxUnits = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-  if (usedUnits >= maxUnits && userObj.requestExhaustedAt && now - userObj.requestExhaustedAt >= 3 * 24 * 60 * 60 * 1000) {
-    userObj.activatedEmails = [];
-    userObj.bonusQuota = 0;
-    userObj.requestExhaustedAt = 0;
-    await saveUserToDb(username, userObj);
-  }
-  return userObj;
-}
-
-async function apiCreateKey(username) {
-  return apiWithLock(username, async () => {
-    const userObj = await getUserFromDb(username);
-    const oldHash = userObj.apiKeyHash;
-    const old = oldHash ? await apiGetKeyRecord(oldHash) : null;
-    const key = API_KEY_PREFIX + crypto.randomBytes(24).toString('hex');
-    const hash = hashSessionToken(key);
-    await apiSaveKeyRecord(hash, {
-      username, preview: key.slice(0, 8) + '...' + key.slice(-4), createdAt: Date.now(),
-      // statistik tetap dilanjutkan saat key diganti
-      totalRequests: (old && old.totalRequests) || 0,
-      successRequests: (old && old.successRequests) || 0,
-      failedRequests: (old && old.failedRequests) || 0,
-      lastRequestAt: (old && old.lastRequestAt) || 0,
-      logs: (old && old.logs) || []
-    });
-    userObj.apiKeyHash = hash;
-    await saveUserToDb(username, userObj);
-    if (oldHash) await remove(ref(db, 'apiKeys/' + oldHash));
-    return key;
-  });
-}
-
-async function apiRevokeKey(username) {
-  return apiWithLock(username, async () => {
-    const userObj = await getUserFromDb(username);
-    if (!userObj || !userObj.apiKeyHash) return;
-    await remove(ref(db, 'apiKeys/' + userObj.apiKeyHash));
-    delete userObj.apiKeyHash;
-    await saveUserToDb(username, userObj);
-  });
-}
-
-async function apiStatusFor(username) {
-  const userObj = await apiLoadUser(username);
-  const record = userObj.apiKeyHash ? await apiGetKeyRecord(userObj.apiKeyHash) : null;
-  return {
-    success: true,
-    hasKey: !!record,
-    key: record ? {
-      preview: record.preview, createdAt: record.createdAt,
-      totalRequests: record.totalRequests || 0, successRequests: record.successRequests || 0,
-      failedRequests: record.failedRequests || 0, lastRequestAt: record.lastRequestAt || 0,
-      logs: record.logs || []
-    } : null,
-    quota: apiQuotaInfo(userObj)
-  };
-}
-
-function apiExtractKey(req, parsedUrl) {
-  return String(req.headers['x-apikey'] || '').trim();
-}
-
-// Proxy endpoint eksternal milik Banggus.
-const OWNER_API_BASE = 'https://api.amprembangguss.vercel.app';
-async function ownerApiRequest(pathname, params) {
-  const u = new URL(OWNER_API_BASE + pathname);
-  Object.entries(params || {}).forEach(([k, v]) => { if (v !== undefined && v !== null) u.searchParams.set(k, String(v)); });
-  const resp = await httpRequestBuffer(u.toString(), { method: 'GET', headers: { 'Accept': 'application/json', 'User-Agent': AM_UA }, timeout: 60000 }, 3);
-  const raw = resp.body.toString('utf8');
-  let data; try { data = JSON.parse(raw); } catch (_) { data = { response: raw.slice(0, 2000) }; }
-  if (resp.status < 200 || resp.status >= 300 || data.status === false || data.success === false)
-    throw apiError(resp.status >= 400 ? resp.status : 502, data.message || data.error || 'API tujuan gagal.');
-  return data;
-}
-function extractAlightLinks(value) {
-  const found = new Set();
-  const raw = String(value || '').replace(/&amp;/g, '&');
-  for (const candidate of (raw.match(/https?:\/\/[^\s"'<>]+/gi) || [])) {
-    let link = candidate.replace(/[),.;]+$/g, '');
-    try {
-      const u = new URL(link);
-      if (u.hostname === 'alight-creative.firebaseapp.com' && u.pathname.includes('/__/auth/links')) {
-        const nested = u.searchParams.get('link'); if (nested) link = nested;
-      }
-      if (/^https:\/\/alightcreative\.com\/auth_action\//i.test(link) ||
-          /^https:\/\/alight-creative\.firebaseapp\.com\/__\/auth\/links/i.test(link)) found.add(link);
-    } catch (_) {}
-  }
-  return Array.from(found);
-}
-
-// Layanan publik: satu request fitur menghabiskan 10 limit request (kecuali Verifikasi Alight Motion: gratis).
-const API_SERVICES = {
-  '/api/alightmotion/magiclink': {
-    cost: 10, name: 'Alight Motion Magic Link',
-    run: async (ctx) => {
-      const email = String(ctx.params.get('email') || '').trim();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw apiError(400, 'Parameter email tidak valid.');
-      return ownerApiRequest('/api/alightmotion/magiclink', { email });
-    }
-  },
-  '/api/alightmotion/verifikasi': {
-    cost: 0, name: 'Alight Motion Verifikasi (gratis, tanpa limit request)',
-    run: async (ctx) => {
-      const email = String(ctx.params.get('email') || '').trim();
-      const url = String(ctx.params.get('url') || ctx.params.get('link') || '').trim();
-      if (!email || !url) throw apiError(400, 'Parameter email dan url wajib.');
-      return ownerApiRequest('/api/alightmotion/verifikasi', { email, url });
-    }
-  },
-  '/api/Netflixtolem/sendtoken': {
-    cost: 10, name: 'Netflix Send Token',
-    run: async (ctx) => {
-      const send = String(ctx.params.get('send') || '').trim();
-      if (!send) throw apiError(400, 'Parameter send wajib.');
-      return ownerApiRequest('/api/Netflixtolem/sendtoken', { send });
-    }
-  },
-  '/api/unsclape/image': {
-    cost: 10, name: 'HD Foto',
-    run: async (ctx) => {
-      const imageUrl = String(ctx.params.get('send') || '').trim();
-      if (!/^https?:\/\/\S+$/i.test(imageUrl)) throw apiError(400, 'Parameter send wajib berisi URL gambar (http/https).');
-      return ownerApiRequest('/api/unsclape/image', { send: imageUrl });
-    }
-  },
-  '/api/tempmail/sendmail': {
-    cost: 10, name: 'Temp Mail (buat email)',
-    run: async (ctx) => {
-      const email = String(ctx.params.get('email') || '').trim();
-      return ownerApiRequest('/api/tempmail/sendmail', { email });
-    }
-  },
-  '/api/tempmail/sendinbox': {
-    cost: 10, name: 'Temp Mail (cek inbox)',
-    run: async (ctx) => {
-      const inbox = String(ctx.params.get('inbox') || '').trim();
-      if (!inbox) throw apiError(400, 'Parameter inbox wajib.');
-      return ownerApiRequest('/api/tempmail/sendinbox', { inbox });
-    }
-  }
-};
-
-function apiError(status, message) { const e = new Error(message); e.status = status; return e; }
-
-function apiReply(res, code, body, quota, totalRequests) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  if (quota) {
-    res.setHeader('X-Request-Used', String(quota.used));
-    res.setHeader('X-Request-Limit', String(quota.total));
-    res.setHeader('X-Request-Remaining', String(quota.remaining));
-  }
-  if (totalRequests !== undefined) res.setHeader('X-Request-Count', String(totalRequests));
-  jsonResponse(res, code, Object.assign({ creator: API_CREATOR }, body));
-}
-
-async function handleApiRequest(req, res, parsedUrl, serverStatus) {
-  const service = API_SERVICES[parsedUrl.pathname];
-  const key = apiExtractKey(req, parsedUrl);
-  if (!key) return apiReply(res, 401, { status: false, message: 'API key wajib. Kirim lewat header X-apikey.' });
-  const invalid = () => apiReply(res, 401, { status: false, message: 'API key tidak valid.' });
-  if (!/^bgs_[a-f0-9]{48}$/.test(key)) return invalid();
-  const hash = hashSessionToken(key);
-  const first = await apiGetKeyRecord(hash);
-  if (!first) return invalid();
-  const username = first.username;
-  res.analyticsUser = username;
-  res.analyticsApiKey = true;
-
-  return apiWithLock(username, async () => {
-    const record = await apiGetKeyRecord(hash);
-    const userObj = record ? await apiLoadUser(username) : null;
-    if (!userObj || userObj.apiKeyHash !== hash) return invalid();
-
-    let code = 200, body, quotaEntry = null;
-    try {
-      if (serverStatus !== 'online' && !userObj.isAdmin) throw apiError(503, 'Server offline.');
-      const q = apiQuotaInfo(userObj);
-      if (service.cost > 0 && !q.unlimited) {
-        if (q.remaining < service.cost) throw apiError(429, 'Limit request habis.');
-        const now = Date.now();
-        quotaEntry = 'api_' + now + '_' + crypto.randomBytes(3).toString('hex');
-        if (!userObj.activatedEmails) userObj.activatedEmails = [];
-        userObj.activatedEmails.push(quotaEntry);
-        if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
-        await saveUserToDb(username, userObj);
-        analyticsQuota(username, service.cost);
-      }
-      body = { status: true, data: await service.run({ username, params: parsedUrl.searchParams }) };
-    } catch (e) {
-      code = e.status || 502;
-      if (!e.status) console.error('[API] ' + parsedUrl.pathname + ':', e.message);
-      body = { status: false, message: e.status ? e.message : 'Layanan gagal diproses. Limit Request tidak terpakai.' };
-      // Request gagal tidak boleh memotong limit: kembalikan jika sudah sempat dipotong
-      if (quotaEntry) { await refillQuotaIfNeeded(username, quotaEntry); quotaEntry = null; }
-    }
-
-    record.totalRequests = (record.totalRequests || 0) + 1;
-    if (code === 200) record.successRequests = (record.successRequests || 0) + 1;
-    else record.failedRequests = (record.failedRequests || 0) + 1;
-    record.lastRequestAt = Date.now();
-    record.logs = [{ at: record.lastRequestAt, service: service.name, code }].concat(record.logs || []).slice(0, 20);
-    await apiSaveKeyRecord(hash, record);
-
-    const latest = (await getUserFromDb(username)) || userObj;
-    apiReply(res, code, body, apiQuotaInfo(latest), record.totalRequests);
-  });
-}
-
 // ==========================================
 // ENDPOINT TIAP FITUR (halaman + daftar API per fitur)
 // ==========================================
@@ -1453,10 +1200,10 @@ const FEATURE_ROUTES = [
     api: ['/api/verif', '/api/magiclink', '/api/status', '/api/video', '/api/redeem', '/api/redeems/active', '/api/redeems/claimed'] },
   { id: 'hdfoto', name: 'HD Foto', path: '/hd-foto', aliases: ['/hdfoto', '/hd'],
     api: ['/api/hd/check-quota', '/api/hd/upscale'] },
-  { id: 'tempmail', name: 'Temp Mail', path: '/temp-mail', aliases: ['/tempmail', '/mail'],
-    api: ['/api/tempmail/check-quota', '/api/tempmail/generate', '/api/tempmail/inbox', '/api/tempmail/history'] },
-  { id: 'apikey', name: 'API Key', path: '/api-key', aliases: ['/apikey', '/api-docs'],
-    api: ['/api/apikey/status', '/api/apikey/create', '/api/apikey/revoke'].concat(Object.keys(API_SERVICES)) },
+  { id: 'capcutpro', name: 'CapCut Pro', path: '/capcut-pro', aliases: ['/capcut', '/capcutpro'],
+    api: ['/api/capcut-pro'] },
+  { id: 'nglSpam', name: 'NGL Spam', path: '/ngl-spam', aliases: ['/ngl', '/nglspam'],
+    api: ['/api/ngl-spam'] },
   { id: 'orders', name: 'Orderan Saya', path: '/orderan', aliases: ['/orders', '/order'],
     api: ['/api/orders/my'] },
   { id: 'vipshop', name: 'Beli VIP', path: '/beli-vip', aliases: ['/vip', '/vipshop', '/vip-shop'],
@@ -1510,7 +1257,7 @@ const ANALYTICS_DB_PATH = 'analytics/v2/hourly';
 //   bi = data masuk : header + isi request yang dikirim user ke server
 //   v  = kunjungan halaman                h  = halaman dilayani dari cache (304)
 //   e  = respons error 5xx pada request API
-const ANALYTICS_FIELDS = ['r', 'ra', 'q', 'b', 'bi', 'v', 'h', 'e'];
+const ANALYTICS_FIELDS = ['r', 'q', 'b', 'bi', 'v', 'h', 'e'];
 const ANALYTICS_USER_FIELDS = ['r', 'q', 'b', 'bi'];
 const ANALYTICS_IGNORED_PATHS = ['/api/admin/analytics', '/api/online/heartbeat', '/api/online/count', '/api/online/offline'];
 let analyticsPending = {};
@@ -1569,7 +1316,6 @@ function analyticsTrack(req, res) {
       const out = headerOut + bodyOut;
       const inn = headerIn + bodyIn;
       d.r = 1;
-      d.ra = res.analyticsApiKey ? 1 : 0;
       d.b = out;
       d.bi = inn;
       d.e = code >= 500 ? 1 : 0;
@@ -1694,6 +1440,12 @@ const htmlTemplate = `<!DOCTYPE html>
   .inp:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
   .inp::placeholder { color:var(--text-2); }
   .inp.mono { font-family:'IBM Plex Mono',monospace; font-size:12.5px; }
+  .pw-wrap { position:relative; }
+  .pw-wrap .inp { padding-right:44px; }
+  .pw-toggle { position:absolute; top:50%; right:6px; transform:translateY(-50%); width:34px; height:34px; display:flex; align-items:center; justify-content:center; background:transparent; border:none; border-radius:8px; color:var(--text-2); cursor:pointer; padding:0; }
+  .pw-toggle:hover { color:var(--text-0); }
+  .pw-toggle:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .pw-toggle[aria-pressed="true"] { color:var(--accent); }
   label.field-label { display:block; font-size:11px; font-weight:600; color:var(--text-1); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px; }
   .btn { display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:11px 16px; border-radius:10px; font-size:13px; font-weight:600; font-family:inherit; border:none; cursor:pointer; transition:transform 0.1s, box-shadow 0.15s, background 0.15s, border-color 0.15s; width:100%; color:white; background:var(--accent); }
   .btn:hover:not(:disabled) { background:var(--accent-2); }
@@ -1825,9 +1577,6 @@ const htmlTemplate = `<!DOCTYPE html>
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   .nav-link.hd-nav.active { background:rgba(34,211,238,0.12); color:#67e8f9; border-color:rgba(34,211,238,0.3); }
-  .nav-link.tm-nav.active { background:rgba(16,185,129,0.12); color:#6ee7b7; border-color:rgba(16,185,129,0.3); }
-  .btn-tm { background:linear-gradient(135deg,#10b981,#059669); color:white; }
-  .btn-tm:hover:not(:disabled) { filter:brightness(1.1); }
   .btn-hd { background:linear-gradient(135deg,#06b6d4,#3b82f6); color:white; }
   .btn-hd:hover:not(:disabled) { filter:brightness(1.1); }
   .hd-compare { position:relative; width:100%; overflow:hidden; border-radius:10px; background:var(--bg-0); border:1px solid var(--line-2); user-select:none; -webkit-user-select:none; touch-action:pan-y; }
@@ -1940,8 +1689,6 @@ const htmlTemplate = `<!DOCTYPE html>
   .nav-link.active { background:var(--accent); color:var(--ink); border-color:var(--ink); box-shadow:3px 3px 0 var(--ink); }
   .nav-link.orders-nav.active { background:var(--info); color:var(--ink); }
   .nav-link.hd-nav.active { background:#22d3ee; color:var(--ink); }
-  .nav-link.tm-nav.active { background:#34d399; color:var(--ink); }
-  .btn-tm { background:linear-gradient(135deg,#34d399,#10b981); color:#fff; text-shadow:1px 1px 0 var(--ink); }
   .nav-section-label { color:var(--err); font-size:14px; }
 
   .stat { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); }
@@ -2011,9 +1758,6 @@ const htmlTemplate = `<!DOCTYPE html>
   ::-webkit-scrollbar-thumb:hover { background:var(--accent-2); }
   ::selection { background:var(--err); color:#fff; }
   @media (prefers-reduced-motion: reduce) { .card, .card-elevated { animation:none; } .btn, .nav-link, .shop-item, .opt-row { transition:none; } }
-  .api-item { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); padding:11px; display:flex; flex-direction:column; gap:8px; }
-  .api-code { font-family:'IBM Plex Mono',monospace; font-size:10.5px; font-weight:500; background:#120d33; border:2px solid var(--ink); border-radius:8px; padding:8px 10px; white-space:pre-wrap; word-break:break-all; margin:0; }
-  .api-actions { display:flex; flex-wrap:wrap; gap:7px; }
   .an-card { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); padding:11px 13px; }
   .an-value { font-size:24px; font-family:'Bangers',cursive; font-weight:400; letter-spacing:0.05em; margin-right:8px; }
   .an-card svg { display:block; width:100%; height:64px; margin-top:6px; }
@@ -2064,8 +1808,8 @@ const htmlTemplate = `<!DOCTYPE html>
     <div class="nav-section-label">Fitur</div>
     <button onclick="switchView('generator')" data-nav="generator" class="nav-link active"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Alight Motion</button>
     <button onclick="switchView('hdfoto')" data-nav="hdfoto" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>HD Foto<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
-    <button onclick="switchView('tempmail')" data-nav="tempmail" class="nav-link tm-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>Temp Mail</button>
-    <button onclick="switchView('apikey')" data-nav="apikey" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2m-5 5 3 3"/></svg>API Key</button>
+    <button onclick="switchView('capcutpro')" data-nav="capcutpro" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5l4 14M12 5l4 14"/></svg>CapCut Pro<span id="capcut-nav-badge" class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">PRO</span></button>
+    <button onclick="switchView('nglSpam')" data-nav="nglSpam" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 8h8M8 11h5"/></svg>NGL Spam<span class="badge badge-info" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
     <div class="nav-section-label">Akun</div>
     <button onclick="switchView('vipshop')" data-nav="vipshop" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14"/></svg>Beli VIP<span class="badge badge-warn" style="margin-left:auto; font-size:9px; padding:1px 6px;">HOT</span></button>
@@ -2111,7 +1855,7 @@ const htmlTemplate = `<!DOCTYPE html>
       
       <div id="auth-form-container" class="auth-tab-content" style="display:flex; flex-direction:column; gap:12px;">
         <div><label class="field-label">Username</label><input type="text" id="auth-username" placeholder="username_kamu" class="inp mono"></div>
-        <div><label class="field-label">Password</label><input type="password" id="auth-password" placeholder="••••••••" class="inp"></div>
+        <div><label class="field-label" for="auth-password">Password</label><div class="pw-wrap"><input type="password" id="auth-password" placeholder="••••••••" class="inp" autocomplete="current-password"><button type="button" id="auth-pw-toggle" class="pw-toggle" onclick="togglePasswordVisibility('auth-password', this)" aria-label="Tampilkan password" aria-pressed="false" title="Tampilkan password"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></div></div>
         <div id="auth-pin-container" class="hide"><label class="field-label">PIN Admin</label><input type="password" id="auth-pin" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="••••••" class="inp mono"></div>
         <div id="email-field-container" class="hide">
           <p style="font-size:10.5px; color:var(--warn); margin:0;">1 perangkat hanya bisa mendaftar 1 akun</p>
@@ -2181,10 +1925,18 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="divider"></div>
         <div>
           <div class="section-head" style="color:var(--ok);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>Verifikasi Magic URL</div>
-          <input type="text" id="magic-url" placeholder="https://alight-creative..." class="inp mono" style="font-size:11.5px;">
+          <div style="display:flex; flex-direction:column; gap:12px; margin-top:4px;">
+            <div>
+              <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px;"><span class="mono" style="font-size:12.5px; font-weight:700;">email <span style="color:var(--err,#e11d48);">*</span></span><span style="font-size:11px; color:var(--text-2);">Email address (required)</span></div>
+              <input type="email" id="verif-email" placeholder="Masukkan email..." class="inp" autocomplete="off">
+            </div>
+            <div>
+              <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px;"><span class="mono" style="font-size:12.5px; font-weight:700;">link <span style="color:var(--err,#e11d48);">*</span></span><span style="font-size:11px; color:var(--text-2);">Alight link (required)</span></div>
+              <input type="text" id="magic-url" placeholder="Masukkan link..." class="inp mono" style="font-size:11.5px;" autocomplete="off">
+            </div>
+          </div>
         </div>
         <button onclick="handleActivate()" class="btn btn-ok">Verifikasi Sekarang</button>
-        <div style="font-size:10.5px; color:var(--text-2); line-height:1.5;">Kirim Magic Link memakai limit request. <strong style="color:var(--ok);">Verifikasi magic link gratis</strong> — tidak memakai limit request.</div>
       </div>
       <div class="card" style="display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:var(--info);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 12v10H4V12"/><path d="M2 7h20v5H2z"/><path d="M12 22V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>Klaim Kode Redeem</div>
@@ -2213,58 +1965,6 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
     </div>
 
-    <div id="section-tempmail" class="hide" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card" style="padding:11px 13px; display:flex; align-items:center; justify-content:space-between; border-color:rgba(16,185,129,0.3);">
-        <div style="display:flex; align-items:center; gap:10px;">
-          <div style="width:34px; height:34px; border-radius:9px; background:linear-gradient(135deg,#10b981,#059669); display:flex; align-items:center; justify-content:center; font-size:17px;">📧</div>
-          <div><div style="font-weight:700; font-size:13px;">Temp Mail</div><div style="font-size:10.5px; color:#6ee7b7;">Email sementara + inbox terbaru</div></div>
-        </div>
-        <span class="badge badge-ok"><span class="online-dot"></span>Ready</span>
-      </div>
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat" style="border-color:rgba(16,185,129,0.3);"><div><div class="stat-label">Limit Request</div><div id="tm-quota-display" class="stat-value">0</div></div></div>
-        <div class="stat" style="border-color:rgba(16,185,129,0.3);"><div><div class="stat-label">Reset</div><div id="tm-reset-display" class="stat-value">24 Jam</div></div></div>
-      </div>
-      <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info); display:flex; gap:6px; align-items:flex-start;">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="margin-top:1px; flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
-        <span><strong>Limit Request</strong> sama dengan semua fitur — setiap email baru = -10 limit request. Jika gagal, limit request otomatis dikembalikan. Melihat inbox &amp; riwayat gratis.</span>
-      </div>
-      <div class="card" style="border-color:rgba(16,185,129,0.3); display:flex; flex-direction:column; gap:10px;">
-        <div class="section-head" style="color:#6ee7b7;">Email</div>
-        <div id="tm-current-empty" style="font-size:11.5px; color:var(--text-2); text-align:center; padding:10px; font-style:italic;">Belum ada email. Tekan "Email Baru" untuk membuat.</div>
-        <div id="tm-current-box" class="hide" style="display:flex; flex-direction:column; gap:7px;">
-          <div id="tm-address" class="link-line mono" style="font-size:12.5px; font-weight:700;" onclick="tmCopyAddress()"></div>
-          <div id="tm-meta" style="font-size:10px; color:var(--text-2);"></div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button onclick="tmCopyAddress()" class="btn btn-ghost btn-sm">Copy Email</button>
-            <button id="tm-btn-back" onclick="tmBackToCurrent()" class="btn btn-ghost btn-sm hide">Ke Email Aktif</button>
-          </div>
-        </div>
-        <div style="display:flex; gap:8px;">
-          <button id="tm-btn-generate" onclick="tmGenerate()" class="btn btn-tm" style="flex:1;"><span id="tm-btn-text">Email Baru</span></button>
-          <button onclick="tmRefresh()" class="btn btn-ghost">Refresh Inbox</button>
-        </div>
-      </div>
-      <div class="card" style="border-color:rgba(16,185,129,0.3); display:flex; flex-direction:column; gap:9px;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="section-head" style="color:#6ee7b7;">Inbox</div>
-          <span id="tm-inbox-status" style="font-size:9.5px; color:var(--text-2);"></span>
-        </div>
-        <div id="tm-inbox-list" style="display:flex; flex-direction:column; gap:7px;">
-          <p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Belum ada pesan</p>
-        </div>
-      </div>
-      <div class="card" style="border-color:rgba(16,185,129,0.3); display:flex; flex-direction:column; gap:9px;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div class="section-head" style="color:#6ee7b7;">Riwayat Email</div>
-          <button onclick="tmLoadHistory()" class="btn btn-ghost btn-xs">Refresh</button>
-        </div>
-        <div id="tm-history-list" style="display:flex; flex-direction:column; gap:7px; max-height:260px; overflow-y:auto;">
-          <p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Memuat...</p>
-        </div>
-      </div>
-    </div>
-
     <div id="section-orders" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
       <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
         <div class="section-head" style="margin:0; color:var(--info);"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</div>
@@ -2280,62 +1980,6 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div id="my-orders-list" style="display:flex; flex-direction:column; gap:9px; max-height:460px; overflow-y:auto;">
         <p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">Memuat...</p>
-      </div>
-    </div>
-
-    <div id="section-apikey" class="hide" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card" style="display:flex; flex-direction:column; gap:9px;">
-        <div class="section-head">API Key</div>
-        <div id="api-key-preview" class="mono" style="font-size:11px; color:var(--text-1); word-break:break-all;">Memuat...</div>
-        <div id="api-copy-hint" class="hide" style="font-size:11px; color:var(--text-2);">Key tidak tersimpan di browser ini. Buat key baru agar bisa disalin.</div>
-        <div id="api-newkey-box" class="hide" style="padding:10px; border:1px dashed var(--warn); border-radius:9px;">
-          <div style="font-size:11px; color:var(--warn); margin-bottom:6px;">API key Anda (tersimpan di browser ini). Jangan dibagikan.</div>
-          <div id="api-newkey" class="mono" style="font-size:11px; word-break:break-all; user-select:all; margin-bottom:7px;"></div>
-          <button onclick="apiCopyKey()" class="btn btn-ghost btn-xs">Salin API Key</button>
-        </div>
-        <div style="display:flex; gap:7px;">
-          <button onclick="apiGenerateKey()" class="btn">Buat Key Baru</button>
-          <button onclick="apiDeleteKey()" class="btn btn-ghost">Hapus Key</button>
-        </div>
-      </div>
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat"><div><div class="stat-label">Total Request</div><div id="api-total" class="stat-value">0</div></div></div>
-        <div class="stat"><div><div class="stat-label">Limit Request Terpakai</div><div id="api-quota" class="stat-value">0</div></div></div>
-        <div class="stat"><div><div class="stat-label">Berhasil</div><div id="api-success" class="stat-value">0</div></div></div>
-        <div class="stat"><div><div class="stat-label">Gagal</div><div id="api-failed" class="stat-value">0</div></div></div>
-      </div>
-      <div class="card">
-        <div class="section-head">Request Terbaru (live)</div>
-        <div id="api-logs" style="display:flex; flex-direction:column; gap:5px; font-size:11px; max-height:220px; overflow-y:auto;"></div>
-      </div>
-      <div class="card" style="display:flex; flex-direction:column; gap:10px;">
-        <div class="section-head">Daftar API</div>
-        <div id="api-key-state" style="font-size:11px; color:var(--text-1);"></div>
-        <button onclick="apiToggleKey()" id="api-toggle-key" class="btn btn-ghost btn-xs">Tampilkan Key</button>
-        <div id="api-list" style="display:flex; flex-direction:column; gap:10px;"></div>
-      </div>
-      <div class="card" id="api-tester" style="display:flex; flex-direction:column; gap:10px;">
-        <div class="section-head">Tes API</div>
-        <div style="font-size:11.5px; color:var(--text-1); line-height:1.6;">
-          <div>1. Tekan <b>Buat Key Baru</b> (sekali saja). Key otomatis terpasang.</div>
-          <div>2. Pilih API di bawah, lalu isi parameternya.</div>
-          <div>3. Tekan <b>Kirim Tes</b>. Setiap tes yang berhasil memakai <b>10 request</b>.</div>
-          <div>4. Lihat status, waktu, dan respon. Kode 200 berarti berhasil, 401 key salah, 429 limit habis, 502 layanan gagal.</div>
-        </div>
-        <select id="api-test-select" class="inp" onchange="apiTesterSelect()"></select>
-        <div id="api-test-desc" style="font-size:11.5px; color:var(--text-1);"></div>
-        <div><label class="field-label" id="api-test-label" for="api-test-input">Parameter</label><input type="text" id="api-test-input" class="inp mono" oninput="apiTesterPreview()" autocomplete="off"></div>
-        <pre id="api-test-url" class="api-code"></pre>
-        <button id="api-test-btn" onclick="apiRunTest()" class="btn">Kirim Tes</button>
-        <div id="api-test-result" class="hide" style="display:flex; flex-direction:column; gap:8px;">
-          <div id="api-test-status" style="font-size:12px;"></div>
-          <pre id="api-test-body" class="api-code" style="max-height:260px; overflow-y:auto;"></pre>
-          <button onclick="apiCopyText(document.getElementById('api-test-body').textContent, 'Respon')" class="btn btn-ghost btn-xs">Salin Respon</button>
-        </div>
-      </div>
-      <div class="card">
-        <div class="section-head">Cara Pakai</div>
-        <pre id="api-docs" class="mono" style="font-size:10.5px; white-space:pre-wrap; word-break:break-all; margin:0;"></pre>
       </div>
     </div>
 
@@ -2573,6 +2217,40 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="section-capcutpro" class="hide" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="card" style="padding:14px; border-color:rgba(139,124,246,0.35);">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div style="width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,#111827,#8b5cf6);display:flex;align-items:center;justify-content:center;color:white;font-weight:900;">C</div>
+          <div><div class="section-head" style="margin:0;">CapCut Pro</div><div id="capcut-access-text" style="font-size:10.5px;color:var(--text-2);">Memuat akses...</div></div>
+        </div>
+        <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);">
+          <div style="font-size:11px;color:var(--text-1);">Fitur ini menggunakan <b>limit request akun yang sama</b>. Satu proses sukses = 1 unit quota (10 request sesuai sistem quota saat ini).</div>
+        </div>
+        <div style="margin-top:10px;"><label class="field-label">Referral <span style="color:var(--text-2);font-weight:400;text-transform:none;">(opsional)</span></label><input type="text" id="capcut-referral" placeholder="referral" value="referral" class="inp"></div>
+        <button id="btn-capcut-pro" onclick="handleCapcutPro()" class="btn" style="width:100%;margin-top:10px;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:white;">🚀 Aktifkan CapCut Pro</button>
+        <div id="capcut-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Memproses...</div>
+        <div id="capcut-result" class="hide" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <div id="section-nglSpam" class="hide" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="card" style="padding:14px; border-color:rgba(96,165,250,0.35);">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div style="width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,#111827,#2563eb);display:flex;align-items:center;justify-content:center;color:white;font-weight:900;">N</div>
+          <div><div class="section-head" style="margin:0;">NGL Spam</div><div id="ngl-access-text" style="font-size:10.5px;color:var(--text-2);">Memuat akses...</div></div>
+        </div>
+        <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);font-size:11px;color:var(--text-1);">Gunakan username NGL tanpa <b>@</b>. Satu proses sukses menggunakan <b>1 unit quota</b> sesuai limit request akun.</div>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:12px;">
+          <div><label class="field-label">Username *</label><input type="text" id="ngl-username" placeholder="username" class="inp" autocomplete="off"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">username tanpa @</div></div>
+          <div><label class="field-label">Message *</label><textarea id="ngl-message" placeholder="message" class="inp" style="height:90px;resize:none;"></textarea></div>
+          <div><label class="field-label">Count <span style="color:var(--text-2);font-weight:400;text-transform:none;">(opsional)</span></label><input type="number" id="ngl-count" placeholder="10" value="10" min="1" max="100" class="inp"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">jumlah · bawaan: 10</div></div>
+          <button id="btn-ngl-spam" onclick="handleNglSpam()" class="btn btn-info">🚀 Kirim NGL Spam</button>
+        </div>
+        <div id="ngl-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Memproses...</div>
+        <div id="ngl-result" class="hide" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
     <div id="section-admin" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
       <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
         <div class="section-head" style="margin:0; color:var(--warn);">Admin Panel</div>
@@ -2580,6 +2258,10 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div style="padding:11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:9px;">
         <div style="font-size:11.5px; font-weight:800; color:var(--warn);">👑 Master Control Panel</div>
+      </div>
+      <div style="padding:11px;background:linear-gradient(135deg,var(--accent-soft),var(--info-soft));border:1px solid rgba(139,124,246,0.3);border-radius:9px;">
+        <div class="section-head" style="color:var(--accent);margin-top:0;">Kontrol Akses Fitur</div>
+        <div id="admin-feature-access-list" style="display:flex;flex-direction:column;gap:7px;">Memuat...</div>
       </div>
       <div>
         <div class="section-head" style="color:var(--warn);">Status Server</div>
@@ -2646,7 +2328,6 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="setAdminOrderFilter('all')" data-afilter="all" class="admin-order-filter btn btn-xs" style="background:var(--info); color:white;">Semua</button>
           <button onclick="setAdminOrderFilter('am')" data-afilter="am" class="admin-order-filter btn btn-ghost btn-xs">AM</button>
           <button onclick="setAdminOrderFilter('hd')" data-afilter="hd" class="admin-order-filter btn btn-ghost btn-xs">HD</button>
-          <button onclick="setAdminOrderFilter('tempmail')" data-afilter="tempmail" class="admin-order-filter btn btn-ghost btn-xs">MAIL</button>
         </div>
         <input type="text" id="admin-order-search" oninput="renderAdminOrders()" placeholder="Cari..." class="inp mono" style="margin-bottom:7px;">
         <div id="admin-orders-list" style="display:flex; flex-direction:column; gap:6px; max-height:250px; overflow-y:auto; font-size:11px;">
@@ -2823,6 +2504,7 @@ let claimedRedeemCodes = {};
 let currentTransactionId = null;
 let cachedVipShopItems = [];
 let myOrders = [];
+let myOrdersCounts = null;
 let allOrders = [];
 let currentAdminOrderFilter = 'all';
 let serverOnline = true;
@@ -3154,12 +2836,12 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-apikey','section-hdfoto','section-tempmail','section-orders','section-contact','section-analytics'].forEach(id => { document.getElementById(id).classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-orders','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
-  else if (viewName === 'apikey') { document.getElementById('section-apikey').classList.remove('hide'); apiInit(); }
-  else if (viewName === 'tempmail') { document.getElementById('section-tempmail').classList.remove('hide'); tmInit(); }
+  else if (viewName === 'capcutpro') { document.getElementById('section-capcutpro').classList.remove('hide'); loadCapcutAccess(); }
+  else if (viewName === 'nglSpam') { document.getElementById('section-nglSpam').classList.remove('hide'); loadNglAccess(); }
   else if (viewName === 'vipshop') {
     document.getElementById('section-vipshop').classList.remove('hide');
     loadVipShopItems(); loadUserTransactions();
@@ -3172,13 +2854,118 @@ function switchView(viewName) {
   else if (viewName === 'admin') {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
     document.getElementById('section-admin').classList.remove('hide');
-    loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders();
+    loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders(); loadAdminFeatureAccess();
   }
   else if (viewName === 'analytics') {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
     document.getElementById('section-analytics').classList.remove('hide');
     startAdminAnalytics();
   }
+}
+
+// ====== CAPCUT PRO ======
+async function loadCapcutAccess() {
+  const textEl = document.getElementById('capcut-access-text');
+  const btn = document.getElementById('btn-capcut-pro');
+  if (!textEl || !btn) return;
+  try {
+    const res = await fetch('/api/feature-access?feature=capcutPro&username=' + encodeURIComponent(loggedInUsername || ''));
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
+    textEl.innerText = data.vipOnly ? '⭐ Khusus VIP' : '✓ Tersedia untuk user';
+    if (!data.enabled && !isAdminUser) { btn.disabled = true; btn.innerText = 'Fitur sedang dinonaktifkan'; }
+    else if (data.vipOnly && !isVipUser && !isAdminUser) { btn.disabled = true; btn.innerText = '🔒 Khusus VIP'; }
+    else { btn.disabled = false; btn.innerText = '🚀 Aktifkan CapCut Pro'; }
+  } catch (e) { textEl.innerText = 'Gagal memuat akses'; }
+}
+
+async function handleCapcutPro() {
+  if (!loggedInUsername) return showToast('Harus login!', 'error');
+  const btn = document.getElementById('btn-capcut-pro');
+  const loading = document.getElementById('capcut-loading');
+  const result = document.getElementById('capcut-result');
+  btn.disabled = true; loading.classList.remove('hide'); result.classList.add('hide');
+  try {
+    const token = localStorage.getItem('authToken') || '';
+    const referral = String(document.getElementById('capcut-referral')?.value || 'referral').trim() || 'referral';
+    const url = '/api/capcut-pro?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(token) + '&referral=' + encodeURIComponent(referral);
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'CapCut Pro gagal diproses');
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:11px;white-space:pre-wrap;word-break:break-word;">' + escapeHtml(JSON.stringify(data.result, null, 2)) + '</div>';
+    result.classList.remove('hide');
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    showToast('CapCut Pro berhasil diproses!', 'success');
+  } catch (e) { showToast(e.message || 'Gagal', 'error'); }
+  finally { loading.classList.add('hide'); btn.disabled = false; loadCapcutAccess(); }
+}
+
+async function loadNglAccess() {
+  const textEl = document.getElementById('ngl-access-text');
+  const btn = document.getElementById('btn-ngl-spam');
+  if (!textEl || !btn) return;
+  try {
+    const res = await fetch('/api/feature-access?feature=nglSpam&username=' + encodeURIComponent(loggedInUsername || ''));
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
+    textEl.innerText = data.vipOnly ? '⭐ Khusus VIP' : '✓ Tersedia untuk user';
+    if (!data.enabled && !isAdminUser) { btn.disabled = true; btn.innerText = 'Fitur sedang dinonaktifkan'; }
+    else if (data.vipOnly && !data.isVip && !isAdminUser) { btn.disabled = true; btn.innerText = '🔒 Khusus VIP'; }
+    else { btn.disabled = false; btn.innerText = '🚀 Kirim NGL Spam'; }
+  } catch (e) { textEl.innerText = 'Gagal memuat akses'; }
+}
+
+async function handleNglSpam() {
+  if (!loggedInUsername) return showToast('Harus login!', 'error');
+  const username = String(document.getElementById('ngl-username').value || '').trim().replace(/^@+/, '');
+  const message = String(document.getElementById('ngl-message').value || '').trim();
+  const countRaw = String(document.getElementById('ngl-count').value || '').trim();
+  const count = countRaw ? Math.max(1, Math.min(100, Number(countRaw))) : 10;
+  if (!username) return showToast('Username wajib!', 'error');
+  if (!message) return showToast('Message wajib!', 'error');
+  if (!Number.isFinite(count)) return showToast('Count tidak valid!', 'error');
+  const btn = document.getElementById('btn-ngl-spam');
+  const loading = document.getElementById('ngl-loading');
+  const result = document.getElementById('ngl-result');
+  btn.disabled = true; loading.classList.remove('hide'); result.classList.add('hide');
+  try {
+    const token = localStorage.getItem('authToken') || '';
+    const url = '/api/ngl-spam?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(token) + '&targetUsername=' + encodeURIComponent(username) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count);
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'NGL Spam gagal diproses');
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:11px;white-space:pre-wrap;word-break:break-word;">' + escapeHtml(JSON.stringify(data.result, null, 2)) + '</div>';
+    result.classList.remove('hide');
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    showToast('NGL Spam berhasil diproses!', 'success');
+  } catch (e) { showToast(e.message || 'Gagal', 'error'); }
+  finally { loading.classList.add('hide'); btn.disabled = false; loadNglAccess(); }
+}
+
+async function loadAdminFeatureAccess() {
+  const box = document.getElementById('admin-feature-access-list');
+  if (!box || !isAdminUser) return;
+  try {
+    const res = await fetch('/api/admin/feature-access?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal');
+    const featureOrder = ['generator','hdfoto','capcutpro','nglSpam','orders','vipshop','chat','profile','announcement','request','contact'];
+    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', capcutpro:'CapCut Pro', nglSpam:'NGL Spam', orders:'Orderan Saya', vipshop:'Beli VIP', chat:'Chat Global', profile:'Profil Akun', announcement:'Pengumuman', request:'Request Fitur', contact:'Hubungi Kami' };
+    box.innerHTML = featureOrder.map(id => {
+      const f = data.features[id] || {enabled:true,vipOnly:false};
+      return '<div style="padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;"><div><b>' + escapeHtml(names[id] || id) + '</b><div style="font-size:9.5px;color:var(--text-2);">Atur akses fitur user</div></div><span class="badge ' + (f.enabled ? 'badge-ok' : 'badge-err') + '">' + (f.enabled ? 'AKTIF' : 'MATI') + (f.vipOnly ? ' • VIP' : '') + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px;"><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,false)">Semua User</button><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,true)">VIP Saja</button><button class="btn btn-ghost btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',false,' + (!!f.vipOnly) + ')">Nonaktifkan</button></div></div>';
+    }).join('');
+  } catch (e) { box.innerHTML = '<div style="font-size:11px;color:var(--err);">Gagal memuat pengaturan.</div>'; }
+}
+
+async function saveFeatureAccess(featureId, enabled, vipOnly) {
+  try {
+    const res = await fetch('/api/admin/feature-access', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') || '', featureId, enabled, vipOnly }) });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal menyimpan');
+    showToast('Pengaturan fitur disimpan', 'success');
+    loadAdminFeatureAccess();
+  } catch (e) { showToast(e.message || 'Gagal', 'error'); }
 }
 
 // ====== ENDPOINT / URL TIAP FITUR (sisi klien) ======
@@ -3248,7 +3035,7 @@ async function loadMyOrders(force = false) {
   try {
     const res = await fetch('/api/orders/my?username=' + encodeURIComponent(loggedInUsername));
     const data = await res.json();
-    if (data.success && data.orders) { myOrders = data.orders; lastMyOrdersFetch = now; setCache('myOrders', myOrders, CACHE_DURATION.myOrders); renderMyOrders(); }
+    if (data.success && data.orders) { myOrders = data.orders; myOrdersCounts = data.counts || null; lastMyOrdersFetch = now; setCache('myOrders', myOrders, CACHE_DURATION.myOrders); renderMyOrders(); }
     else if (container) container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">Belum ada orderan</p>';
   } catch(e) {
     if (container) container.innerHTML = '<p style="font-size:11px; color:var(--err); text-align:center; padding:12px;">Gagal</p>';
@@ -3261,13 +3048,15 @@ function renderMyOrders() {
   const search = (document.getElementById('order-search-input')?.value || '').toLowerCase().trim();
   let filtered = myOrders;
   if (search) filtered = myOrders.filter(o => (o.orderId||'').toLowerCase().includes(search) || (o.type||'').toLowerCase().includes(search) || (o.detail||'').toLowerCase().includes(search));
-  document.getElementById('my-orders-total').innerText = myOrders.length;
-  document.getElementById('my-orders-am').innerText = myOrders.filter(o => o.type === 'am').length;
+  const totalCount = myOrdersCounts ? myOrdersCounts.total : myOrders.length;
+  const amCount = myOrdersCounts ? myOrdersCounts.am : myOrders.filter(o => o.type === 'am').length;
+  document.getElementById('my-orders-total').innerText = Number(totalCount).toLocaleString('id-ID');
+  document.getElementById('my-orders-am').innerText = Number(amCount).toLocaleString('id-ID');
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">' + (search ? 'Tidak cocok' : 'Belum ada') + '</p>'; return; }
   container.innerHTML = filtered.map(o => {
-    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
-    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'tempmail' ? 'Temp Mail' : o.type === 'apk' ? 'APK Build' : 'Unknown';
-    const typeBadge = o.type === 'am' ? 'badge-accent' : o.type === 'hd' ? 'badge-ok' : o.type === 'tempmail' ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
+    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'apk' ? '📦' : '📱';
+    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'apk' ? 'APK Build' : 'Unknown';
+    const typeBadge = o.type === 'am' ? 'badge-accent' : o.type === 'hd' ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     return '<div class="hist-item">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
@@ -3319,7 +3108,7 @@ function renderAdminOrders() {
   if (search) filtered = filtered.filter(o => (o.orderId||'').toLowerCase().includes(search) || (o.username||'').toLowerCase().includes(search) || (o.detail||'').toLowerCase().includes(search));
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px;">Tidak ada</p>'; return; }
   container.innerHTML = filtered.slice(0, 100).map(o => {
-    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'tempmail' ? '📧' : o.type === 'apk' ? '📦' : '📱';
+    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'apk' ? '📦' : '📱';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
     return '<div style="padding:8px 10px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:7px;">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:4px;">' +
@@ -3474,478 +3263,6 @@ async function handleGenerateHd() {
   }
 }
 
-// ====== TEMP MAIL (limit request sama dengan fitur lain) ======
-let tmCurrentId = '';
-let tmViewingId = '';
-let tmViewingIsCurrent = false;
-let tmMessages = [];
-let tmHistory = [];
-let tmOpenIndex = -1;
-let tmBusy = false;
-let tmPollTimer = null;
-let tmLastEmail = null;
-let tmReqSeq = 0;
-
-function tmAttr(text) {
-  return escapeHtml(String(text || '')).split('"').join('&quot;').split("'").join('&#39;');
-}
-function tmFormatDate(v) {
-  if (v === undefined || v === null || v === '') return '';
-  var d = new Date(v);
-  if (isNaN(d.getTime())) return String(v);
-  return d.toLocaleString('id-ID', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
-}
-function updateTempMailQuotaDisplay() {
-  var el = document.getElementById('tm-quota-display');
-  if (el) {
-    { var remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
-  }
-  var resetEl = document.getElementById('tm-reset-display');
-  if (resetEl) resetEl.innerText = isAdminUser ? '∞' : 'Reset 3 hari setelah habis';
-}
-function tmCopyText(text, label) {
-  navigator.clipboard.writeText(text).then(function() { showToast((label || 'Teks') + ' tersalin!', 'success'); }).catch(function() { showToast('Gagal menyalin', 'error'); });
-}
-function tmCopyAddress() { if (tmLastEmail) tmCopyText(tmLastEmail.address, 'Email'); }
-
-function tmRenderCurrent(email) {
-  tmLastEmail = email || null;
-  var empty = document.getElementById('tm-current-empty');
-  var box = document.getElementById('tm-current-box');
-  var back = document.getElementById('tm-btn-back');
-  if (!email) { empty.classList.remove('hide'); box.classList.add('hide'); return; }
-  empty.classList.add('hide');
-  box.classList.remove('hide');
-  document.getElementById('tm-address').innerText = email.address;
-  document.getElementById('tm-meta').innerText = (email.isCurrent ? 'Email aktif' : 'Dari riwayat') + ' • dibuat ' + tmFormatDate(email.createdAt) + ' • berlaku s/d ' + tmFormatDate(email.expiresAt) + (email.expired ? ' (kedaluwarsa)' : '');
-  if (email.isCurrent || !tmCurrentId) back.classList.add('hide'); else back.classList.remove('hide');
-}
-
-function tmFullDate(v) {
-  if (v === undefined || v === null || v === '') return '';
-  var d = new Date(v);
-  if (isNaN(d.getTime())) return String(v);
-  return d.toLocaleString('id-ID', { weekday:'long', day:'numeric', month:'long', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit' });
-}
-function tmLinkify(text) {
-  var out = escapeHtml(text || '');
-  out = out.replace(/(https?:[/][/][^ <]+)/gi, function(u) { return '<a href="' + u + '">' + u + '</a>'; });
-  out = out.replace(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,})/g, function(m, a, off, str) {
-    return str.charAt(off - 1) === ':' || str.charAt(off - 1) === '"' ? m : '<a href="mailto:' + m + '">' + m + '</a>';
-  });
-  return out;
-}
-function tmBuildSrcdoc(m) {
-  var body = m.html_content ? m.html_content : '<div style="white-space:pre-wrap">' + tmLinkify(m.clean_content || m.preview || '(kosong)') + '</div>';
-  var csp = "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:";
-  return '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
-    '<base target="_blank"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<style>html,body{margin:0;padding:0;background:#fff;color:#202124;}' +
-    'body{padding:14px 12px;font-family:Roboto,Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;word-break:break-word;overflow-wrap:anywhere;}' +
-    'a{color:#1a56db;} img{max-width:100%;height:auto;} table{max-width:100%;} pre{white-space:pre-wrap;}</style></head><body>' + body + '</body></html>';
-}
-function tmFitFrame(frame) {
-  try {
-    var d = frame.contentDocument;
-    if (!d) return;
-    var h = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0);
-    frame.style.height = (h + 4) + 'px';
-  } catch (e) {}
-}
-function tmRenderMessages() {
-  var c = document.getElementById('tm-inbox-list');
-  if (!tmMessages.length) {
-    c.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">' + (tmLastEmail ? 'Inbox kosong. Kirim email ke alamat di atas lalu tekan Refresh.' : 'Belum ada pesan') + '</p>';
-    return;
-  }
-  c.innerHTML = tmMessages.map(function(m, i) {
-    var open = (i === tmOpenIndex);
-    var html = '<div class="hist-item" style="border-color:rgba(16,185,129,0.25);">' +
-      '<div style="cursor:pointer;" onclick="tmToggleMessage(' + i + ')">' +
-        '<div style="display:flex; justify-content:space-between; gap:8px; margin-bottom:3px;">' +
-          '<span style="font-size:11px; font-weight:700; color:#6ee7b7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(m.from || '(tanpa pengirim)') + '</span>' +
-          '<span style="font-size:9px; color:var(--text-2); flex-shrink:0;">' + escapeHtml(tmFormatDate(m.date)) + '</span>' +
-        '</div>' +
-        '<div style="font-size:11.5px; font-weight:600;">' + escapeHtml(m.subject || '(tanpa subjek)') + '</div>' +
-        (open ? '' : '<div style="font-size:10.5px; color:var(--text-2); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(m.preview || '') + '</div>') +
-      '</div>';
-    if (open) {
-      html += '<div style="margin-top:8px; padding:8px 10px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:8px; font-size:10.5px; line-height:1.55; word-break:break-word;">' +
-        '<div><span style="color:var(--text-2);">Dari:</span> ' + escapeHtml(m.from || '') + (m.fromAddress ? ' &lt;' + escapeHtml(m.fromAddress) + '&gt;' : '') + '</div>' +
-        '<div><span style="color:var(--text-2);">Kepada:</span> ' + escapeHtml(tmLastEmail ? tmLastEmail.address : '') + '</div>' +
-        '<div><span style="color:var(--text-2);">Tanggal:</span> ' + escapeHtml(tmFullDate(m.date)) + '</div>' +
-        '<div><span style="color:var(--text-2);">Subjek:</span> ' + escapeHtml(m.subject || '(tanpa subjek)') + '</div>' +
-      '</div>';
-      html += '<div style="margin-top:8px; border-radius:12px; overflow:hidden; border:1px solid var(--line-2); background:#fff;">' +
-        '<iframe id="tm-frame-' + i + '" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" onload="tmFitFrame(this)" style="width:100%; height:240px; border:0; display:block; background:#fff;" srcdoc="' + tmAttr(tmBuildSrcdoc(m)) + '"></iframe>' +
-      '</div>';
-      var links = (m.extracted_links || []).filter(function(l) { return l.indexOf('http://') === 0 || l.indexOf('https://') === 0; });
-      if (links.length) {
-        html += '<div style="margin-top:7px; display:flex; flex-direction:column; gap:5px;">';
-        links.forEach(function(l) {
-          html += '<a href="' + tmAttr(l) + '" target="_blank" rel="noopener noreferrer" class="link-line" style="display:block; font-size:10px; text-decoration:none;">' + escapeHtml(l) + '</a>';
-        });
-        html += '</div>';
-      }
-      var hasAlightMagicLink = links.some(function(l) { return l.indexOf('alightcreative.com/auth_action/') !== -1; });
-      if (hasAlightMagicLink) html += '<div style="margin-top:7px;"><button onclick="tmCopyMagicLink(' + i + ')" class="btn btn-sm" style="background:var(--accent);">Salin Magic Link Alight Motion</button></div>';
-      html += '<div style="margin-top:7px;"><button onclick="tmCopyMessage(' + i + ')" class="btn btn-ghost btn-xs">Copy Isi</button></div>';
-    }
-    return html + '</div>';
-  }).join('');
-}
-function tmToggleMessage(i) { tmOpenIndex = (tmOpenIndex === i) ? -1 : i; tmRenderMessages(); }
-function tmCopyMessage(i) { var m = tmMessages[i]; if (m) tmCopyText(m.clean_content || m.preview || '', 'Isi pesan'); }
-function tmCopyMagicLink(i) { var m = tmMessages[i]; var link = m && (m.extracted_links || []).find(function(l) { return l.indexOf('alightcreative.com/auth_action/') !== -1; }); if (link) tmCopyText(link, 'Magic Link Alight Motion'); else showToast('Magic link tidak ditemukan', 'error'); }
-
-function tmRenderHistory() {
-  var c = document.getElementById('tm-history-list');
-  if (!tmHistory.length) { c.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Belum ada riwayat</p>'; return; }
-  c.innerHTML = tmHistory.map(function(h, i) {
-    var active = (h.id === tmViewingId);
-    var badge = h.isCurrent ? '<span class="badge badge-ok" style="font-size:9px;">AKTIF</span>' : (h.expired ? '<span class="badge badge-muted" style="font-size:9px;">EXPIRED</span>' : '<span class="badge badge-muted" style="font-size:9px;">LAMA</span>');
-    return '<div class="hist-item" style="cursor:pointer; border-color:' + (active ? 'rgba(16,185,129,0.7)' : 'rgba(16,185,129,0.2)') + ';" onclick="tmOpenHistory(' + i + ')">' +
-      '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:3px;">' +
-        '<span class="mono" style="font-size:11px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(h.address) + '</span>' + badge +
-      '</div>' +
-      '<div style="font-size:9.5px; color:var(--text-2);">' + escapeHtml(tmFormatDate(h.createdAt)) + ' • ' + (h.messageCount || 0) + ' pesan</div>' +
-    '</div>';
-  }).join('');
-}
-function tmOpenHistory(i) { var h = tmHistory[i]; if (!h) return; tmOpenIndex = -1; tmLoadInbox(h.id, false); }
-function tmBackToCurrent() { tmOpenIndex = -1; tmLoadInbox('', false); }
-function tmRefresh() { tmLoadInbox(tmViewingId || '', false); }
-
-async function tmLoadHistory() {
-  if (!loggedInUsername) return;
-  try {
-    var res = await fetch('/api/tempmail/history?username=' + encodeURIComponent(loggedInUsername));
-    var data = await res.json();
-    if (data.success) {
-      tmHistory = data.history || [];
-      tmCurrentId = data.currentId || '';
-      tmRenderHistory();
-    }
-  } catch (e) {}
-}
-
-async function tmLoadInbox(id, silent) {
-  if (!loggedInUsername) return;
-  var seq = ++tmReqSeq;
-  var statusEl = document.getElementById('tm-inbox-status');
-  if (!silent && statusEl) statusEl.innerText = 'Memuat...';
-  try {
-    var url = '/api/tempmail/inbox?username=' + encodeURIComponent(loggedInUsername) + (id ? '&id=' + encodeURIComponent(id) : '');
-    var res = await fetch(url);
-    var data = await res.json();
-    if (seq !== tmReqSeq) return;
-    if (!data.success) { if (!silent) showToast(data.message || 'Gagal memuat inbox', 'error'); if (statusEl) statusEl.innerText = ''; return; }
-    var prevCount = (tmViewingId && data.email && data.email.id === tmViewingId) ? tmMessages.length : -1;
-    tmRenderCurrent(data.email);
-    if (data.email) { tmViewingId = data.email.id; tmViewingIsCurrent = !!data.email.isCurrent; if (data.email.isCurrent) tmCurrentId = data.email.id; }
-    else { tmViewingId = ''; tmViewingIsCurrent = false; }
-    tmMessages = data.messages || [];
-    if (tmOpenIndex >= tmMessages.length) tmOpenIndex = -1;
-    tmRenderMessages();
-    tmRenderHistory();
-    if (statusEl) statusEl.innerText = data.email ? ((data.live ? 'Live' : 'Tersimpan') + ' • ' + new Date().toLocaleTimeString('id-ID', { hour:'2-digit', minute:'2-digit', second:'2-digit' })) : '';
-    if (prevCount >= 0 && tmMessages.length > prevCount && silent) showToast('📧 Email baru masuk!', 'success');
-    if (!silent && data.liveError) showToast('Inbox live gagal, menampilkan data tersimpan', 'info');
-  } catch (e) {
-    if (!silent) showToast('Gagal memuat inbox', 'error');
-    if (statusEl) statusEl.innerText = '';
-  }
-}
-
-async function tmGenerate() {
-  if (!loggedInUsername) return showToast('Login dulu!', 'error');
-  if (tmBusy) return;
-  if (!guardServerOnline('Temp Mail')) return;
-  if (tmCurrentId && !confirm('Buat email baru? Memakai 10 limit request. Email lama tetap ada di riwayat (pesan yang sudah termuat), tapi inbox barunya tidak dipantau lagi.')) return;
-  tmBusy = true;
-  var btn = document.getElementById('tm-btn-generate');
-  var btnText = document.getElementById('tm-btn-text');
-  btn.disabled = true; btnText.innerText = 'Membuat...';
-  try {
-    var qRes = await fetch('/api/tempmail/check-quota?username=' + encodeURIComponent(loggedInUsername));
-    var qData = await qRes.json();
-    if (!qData.allowed) { showToast('Limit request habis!', 'error'); return; }
-    var res = await fetch('/api/tempmail/generate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: loggedInUsername }) });
-    var data = await res.json();
-    if (data.success) {
-      if (data.quotaInfo) { userQuotaData.usedQuota = (data.quotaInfo.usedQuota || 0) * 10; updateQuotaDisplay(data.quotaInfo); }
-      updateTempMailQuotaDisplay();
-      tmCurrentId = data.email.id; tmViewingId = data.email.id; tmViewingIsCurrent = true;
-      tmMessages = []; tmOpenIndex = -1;
-      tmRenderCurrent(data.email); tmRenderMessages();
-      document.getElementById('tm-inbox-status').innerText = 'Menunggu email masuk...';
-      showToast('Email dibuat: ' + escapeHtml(data.email.address), 'success');
-      tmLoadHistory();
-      tmStartPolling();
-    } else {
-      if (data.quotaInfo) { updateQuotaDisplay(data.quotaInfo); updateTempMailQuotaDisplay(); }
-      showToast(data.message || 'Gagal membuat email', 'error', 4000);
-    }
-  } catch (e) {
-    showToast('Gagal membuat email', 'error');
-  } finally {
-    tmBusy = false; btn.disabled = false; btnText.innerText = 'Email Baru';
-  }
-}
-
-function tmStartPolling() {
-  if (tmPollTimer) return;
-  tmPollTimer = setInterval(function() {
-    if (currentView !== 'tempmail') { tmStopPolling(); return; }
-    if (document.hidden || !loggedInUsername) return;
-    if (tmViewingIsCurrent && tmLastEmail && !tmLastEmail.expired) tmLoadInbox(tmViewingId, true);
-  }, 10000);
-}
-function tmStopPolling() { if (tmPollTimer) { clearInterval(tmPollTimer); tmPollTimer = null; } }
-
-async function tmInit() {
-  updateTempMailQuotaDisplay();
-  tmLoadHistory();
-  await tmLoadInbox(tmViewingId || '', false);
-  tmStartPolling();
-}
-
-// ====== API KEY (CLIENT) ======
-var apiPollTimer = null;
-var apiPlainKey = '';
-
-async function apiCall(action) {
-  var res = await fetch('/api/apikey/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') }) });
-  var data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Gagal');
-  return data;
-}
-
-function apiStoreName() { return 'apiKey_' + loggedInUsername; }
-function apiForgetKey() { apiPlainKey = ''; try { localStorage.removeItem(apiStoreName()); } catch (e) {} }
-function apiSyncKeyBox(data) {
-  if (!apiPlainKey) { try { apiPlainKey = localStorage.getItem(apiStoreName()) || ''; } catch (e) {} }
-  var preview = apiPlainKey ? apiPlainKey.slice(0, 8) + '...' + apiPlainKey.slice(-4) : '';
-  var match = !!(data.hasKey && data.key.preview === preview);
-  if (apiPlainKey && !match) apiForgetKey();
-  document.getElementById('api-newkey').innerText = match ? apiPlainKey : '';
-  document.getElementById('api-newkey-box').classList.toggle('hide', !match);
-  document.getElementById('api-copy-hint').classList.toggle('hide', match || !data.hasKey);
-  apiRenderList();
-}
-
-function apiRender(data) {
-  apiSyncKeyBox(data);
-  var k = data.key || {};
-  var q = data.quota || {};
-  document.getElementById('api-key-preview').innerText = data.hasKey ? 'Key aktif: ' + k.preview : 'Belum ada API key';
-  document.getElementById('api-total').innerText = k.totalRequests || 0;
-  document.getElementById('api-success').innerText = k.successRequests || 0;
-  document.getElementById('api-failed').innerText = k.failedRequests || 0;
-  document.getElementById('api-quota').innerText = (q.usedRequests || q.used || 0) + '/' + (q.totalRequests || q.total || 0) + ' request';
-  var logs = k.logs || [];
-  document.getElementById('api-logs').innerHTML = logs.length ? logs.map(function(l) {
-    return '<div class="hist-item">' + escapeHtml(new Date(l.at).toLocaleString('id-ID')) + ' • ' + escapeHtml(l.service) + ' • ' + Number(l.code) + '</div>';
-  }).join('') : '<p style="color:var(--text-2); text-align:center;">Belum ada request</p>';
-}
-
-function apiRenderDocs() {
-  var base = location.origin;
-  var head = ' -H "X-apikey: API_KEY_ANDA"';
-  document.getElementById('api-docs').textContent = [
-    'Semua endpoint memakai 10 request, kecuali Verifikasi Alight Motion yang gratis. Header X-apikey wajib.',
-    'Magic link Alight Motion', 'curl "' + base + '/api/alightmotion/magiclink?email=EMAIL"' + head, '',
-    'Verifikasi Alight Motion', 'curl "' + base + '/api/alightmotion/verifikasi?email=EMAIL&url=MAGIC_LINK"' + head, '',
-    'Netflix send token', 'curl "' + base + '/api/Netflixtolem/sendtoken?send=VALUE"' + head, '',
-    'HD Foto', 'curl "' + base + '/api/unsclape/image?send=URL_GAMBAR"' + head, '',
-    'Buat Temp Mail', 'curl "' + base + '/api/tempmail/sendmail?email=EMAIL"' + head, '',
-    'Cek Inbox', 'curl "' + base + '/api/tempmail/sendinbox?inbox=EMAIL"' + head
-  ].join(String.fromCharCode(10));
-}
-
-async function apiRefresh() {
-  if (currentView !== 'apikey' || !loggedInUsername) return apiStopPolling();
-  if (!isPageVisible) return;
-  try { apiRender(await apiCall('status')); }
-  catch (e) { document.getElementById('api-key-preview').innerText = e.message; }
-}
-function apiStopPolling() { if (apiPollTimer) { clearInterval(apiPollTimer); apiPollTimer = null; } }
-function apiInit() {
-  apiPlainKey = '';
-  document.getElementById('api-newkey').innerText = '';
-  document.getElementById('api-newkey-box').classList.add('hide');
-  apiRenderDocs(); apiRefresh(); apiStopPolling();
-  apiPollTimer = setInterval(apiRefresh, 5000);
-}
-async function apiGenerateKey() {
-  if (!confirm('Buat API key baru? Key lama langsung tidak berlaku.')) return;
-  try {
-    var data = await apiCall('create');
-    apiPlainKey = data.newKey;
-    try { localStorage.setItem(apiStoreName(), apiPlainKey); } catch (e) {}
-    apiRender(data);
-    showToast('API key dibuat!', 'success');
-  } catch (e) { showToast(e.message, 'error'); }
-}
-async function apiDeleteKey() {
-  if (!confirm('Hapus API key?')) return;
-  try {
-    var data = await apiCall('revoke');
-    apiForgetKey();
-    apiRender(data);
-    showToast('API key dihapus', 'success');
-  } catch (e) { showToast(e.message, 'error'); }
-}
-function apiCopyFallback(text) {
-  var el = document.createElement('textarea');
-  el.value = text; el.setAttribute('readonly', ''); el.style.position = 'fixed'; el.style.opacity = '0';
-  document.body.appendChild(el); el.select();
-  var ok = false;
-  try { ok = document.execCommand('copy'); } catch (e) {}
-  document.body.removeChild(el);
-  showToast(ok ? 'API key tersalin!' : 'Gagal menyalin, tekan lama pada key', ok ? 'success' : 'error');
-}
-function apiCopyKey() {
-  if (!apiPlainKey) return;
-  if (!navigator.clipboard) return apiCopyFallback(apiPlainKey);
-  navigator.clipboard.writeText(apiPlainKey).then(function() { showToast('API key tersalin!', 'success'); }).catch(function() { apiCopyFallback(apiPlainKey); });
-}
-
-// ====== DAFTAR API & TES API ======
-var API_ITEMS = [
-  { name: 'HD Foto', path: '/api/unsclape/image', param: 'send', sample: 'URL_GAMBAR', label: 'URL gambar (http/https)', desc: 'Memperjelas / upscale foto dari URL gambar publik.' },
-  { name: 'Buat Temp Mail', path: '/api/tempmail/sendmail', param: 'email', sample: 'EMAIL', label: 'Email', desc: 'Membuat email sementara.' },
-  { name: 'Cek Inbox', path: '/api/tempmail/sendinbox', param: 'inbox', sample: 'EMAIL', label: 'Alamat email sementara', desc: 'Melihat pesan masuk pada email sementara.' }
-];
-var apiShowKey = false;
-var apiListSignature = null;
-var apiTestBusy = false;
-
-function apiUrlFor(item, value) {
-  return location.origin + item.path + '?' + item.param + '=' + (value ? encodeURIComponent(value) : item.sample);
-}
-function apiKeyText(real) {
-  if (!apiPlainKey) return 'API_KEY_ANDA';
-  return (real || apiShowKey) ? apiPlainKey : apiPlainKey.slice(0, 8) + '...' + apiPlainKey.slice(-4);
-}
-function apiCurlFor(item, real, value) {
-  return 'curl "' + apiUrlFor(item, value) + '" -H "X-apikey: ' + apiKeyText(real) + '"';
-}
-function apiJsFor(item) {
-  return [
-    'const res = await fetch("' + apiUrlFor(item) + '", {',
-    '  headers: { "X-apikey": "' + apiKeyText(true) + '" }',
-    '});',
-    'console.log(await res.json());'
-  ].join(String.fromCharCode(10));
-}
-function apiCopyText(text, label) {
-  var done = function() { showToast(label + ' tersalin!', 'success'); };
-  var fallback = function() {
-    var el = document.createElement('textarea');
-    el.value = text; el.style.position = 'fixed'; el.style.opacity = '0';
-    document.body.appendChild(el); el.select();
-    var ok = false;
-    try { ok = document.execCommand('copy'); } catch (e) {}
-    el.remove();
-    if (ok) done(); else showToast('Gagal menyalin', 'error');
-  };
-  if (!navigator.clipboard) return fallback();
-  navigator.clipboard.writeText(text).then(done).catch(fallback);
-}
-function apiMakeEl(tag, className, text) {
-  var el = document.createElement(tag);
-  if (className) el.className = className;
-  if (text) el.textContent = text;
-  return el;
-}
-function apiRenderList() {
-  var signature = loggedInUsername + '|' + apiPlainKey + '|' + apiShowKey;
-  if (signature === apiListSignature) return;
-  apiListSignature = signature;
-  document.getElementById('api-key-state').textContent = apiPlainKey ? 'API key kamu sudah terpasang. Tinggal salin.' : 'Buat API key dulu di atas agar otomatis terpasang.';
-  var toggle = document.getElementById('api-toggle-key');
-  toggle.textContent = apiShowKey ? 'Sembunyikan Key' : 'Tampilkan Key';
-  toggle.classList.toggle('hide', !apiPlainKey);
-  var list = document.getElementById('api-list');
-  list.innerHTML = '';
-  API_ITEMS.forEach(function(item, index) {
-    var box = apiMakeEl('div', 'api-item');
-    var head = apiMakeEl('div');
-    head.appendChild(apiMakeEl('span', 'badge badge-ok', 'GET'));
-    head.appendChild(apiMakeEl('b', '', ' ' + item.name));
-    box.appendChild(head);
-    box.appendChild(apiMakeEl('div', '', item.desc + (item.path === '/api/alightmotion/verifikasi' ? ' Biaya: gratis (tanpa limit request).' : ' Biaya: 10 request.')));
-    box.appendChild(apiMakeEl('pre', 'api-code', apiCurlFor(item, false)));
-    var actions = apiMakeEl('div', 'api-actions');
-    [
-      ['Salin URL', function() { apiCopyText(apiUrlFor(item), 'URL'); }],
-      ['Salin cURL', function() { apiCopyText(apiCurlFor(item, true), 'cURL'); }],
-      ['Salin JavaScript', function() { apiCopyText(apiJsFor(item), 'Kode JavaScript'); }],
-      ['Tes', function() {
-        document.getElementById('api-test-select').value = String(index);
-        apiTesterSelect();
-        document.getElementById('api-tester').scrollIntoView({ behavior: 'smooth' });
-      }]
-    ].forEach(function(action) {
-      var btn = apiMakeEl('button', 'btn btn-ghost btn-xs', action[0]);
-      btn.onclick = action[1];
-      actions.appendChild(btn);
-    });
-    box.appendChild(actions);
-    list.appendChild(box);
-  });
-  var select = document.getElementById('api-test-select');
-  if (!select.options.length) {
-    API_ITEMS.forEach(function(item, index) { select.add(new Option(item.name, String(index))); });
-    apiTesterSelect();
-  } else apiTesterPreview();
-}
-function apiToggleKey() { apiShowKey = !apiShowKey; apiRenderList(); }
-function apiTesterItem() { return API_ITEMS[Number(document.getElementById('api-test-select').value) || 0]; }
-function apiTesterSelect() {
-  var item = apiTesterItem();
-  document.getElementById('api-test-desc').textContent = item.desc + ' Format respon: creator, status, data (atau message jika gagal).';
-  document.getElementById('api-test-label').textContent = item.label;
-  var input = document.getElementById('api-test-input');
-  input.value = ''; input.placeholder = item.sample;
-  document.getElementById('api-test-result').classList.add('hide');
-  apiTesterPreview();
-}
-function apiTesterPreview() {
-  document.getElementById('api-test-url').textContent = apiCurlFor(apiTesterItem(), false, document.getElementById('api-test-input').value.trim());
-}
-async function apiRunTest() {
-  if (apiTestBusy) return;
-  if (!apiPlainKey) return showToast('Buat API key dulu!', 'error');
-  var item = apiTesterItem();
-  var value = document.getElementById('api-test-input').value.trim();
-  if (!value) return showToast('Isi parameter dulu!', 'error');
-  if (!confirm(item.path === '/api/alightmotion/verifikasi' ? 'Kirim tes? Verifikasi gratis, tidak memakai limit request.' : 'Kirim tes? Jika berhasil memakai 10 request.')) return;
-  apiTestBusy = true;
-  var btn = document.getElementById('api-test-btn');
-  var status = document.getElementById('api-test-status');
-  var body = document.getElementById('api-test-body');
-  btn.disabled = true; btn.textContent = 'Mengirim...';
-  document.getElementById('api-test-result').classList.remove('hide');
-  status.textContent = 'Menunggu respon...'; body.textContent = '';
-  var started = Date.now();
-  try {
-    var res = await fetch(apiUrlFor(item, value), { headers: { 'X-apikey': apiPlainKey } });
-    var text = await res.text();
-    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
-    var remain = res.headers.get('X-Request-Remaining');
-    status.textContent = (res.ok ? '✅ ' : '❌ ') + 'HTTP ' + res.status + ' • ' + (Date.now() - started) + ' ms' + (remain ? ' • sisa request: ' + remain : '');
-    body.textContent = text;
-    apiRefresh();
-  } catch (e) {
-    status.textContent = '❌ Gagal terhubung';
-    body.textContent = e.message;
-  } finally {
-    apiTestBusy = false; btn.disabled = false; btn.textContent = 'Kirim Tes';
-  }
-}
-
 // ====== ANALITIK ADMIN ======
 var analyticsTimer = null;
 var analyticsSeq = 0;
@@ -3989,7 +3306,6 @@ async function loadAdminAnalytics() {
     if (!data.success) throw new Error(data.message || 'Gagal memuat');
     var metrics = [
       { name: 'Request user (API)', get: function(d) { return d.r; }, show: analyticsNumber },
-      { name: 'Request lewat API key', get: function(d) { return d.ra; }, show: analyticsNumber },
       { name: 'Limit request terpakai', get: function(d) { return d.q; }, show: analyticsNumber },
       { name: 'Data keluar (respons API ke user)', get: function(d) { return d.b; }, show: analyticsBytes },
       { name: 'Data masuk (request dari user)', get: function(d) { return d.bi; }, show: analyticsBytes },
@@ -4087,6 +3403,24 @@ function switchAuthTab(mode) {
     emailField.classList.remove('hide'); btnText.innerText = 'Daftar';
     const pinBox = document.getElementById('auth-pin-container'); if (pinBox) pinBox.classList.add('hide');
   }
+}
+
+var PW_ICON_SHOW = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+var PW_ICON_HIDE = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+// Tampilkan / sembunyikan password agar user bisa memeriksa ketikannya
+function togglePasswordVisibility(inputId, btn) {
+  var input = document.getElementById(inputId);
+  if (!input) return;
+  var show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  if (btn) {
+    btn.innerHTML = show ? PW_ICON_HIDE : PW_ICON_SHOW;
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+    var label = show ? 'Sembunyikan password' : 'Tampilkan password';
+    btn.setAttribute('aria-label', label); btn.title = label;
+  }
+  input.focus();
 }
 
 async function handleAuthAction() {
@@ -5517,8 +4851,9 @@ async function handleSendEmail() {
     const data = await res.json();
     if (data.success) {
       sendText.innerText = 'Kirim Magic Link';
-      currentResultText = JSON.stringify(data.result, null, 2);
+      currentResultText = '✅ ' + (data.message || 'Magic link berhasil dikirim.');
       resultText.innerText = currentResultText;
+      try { document.getElementById('verif-email').value = email; } catch (e) {}
       if (data.orderId) showToast('✅ Order ID: ' + data.orderId, 'order', 5000);
       else showToast('Magic link terkirim!', 'success');
       if (!isAdminUser && data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
@@ -5541,9 +4876,9 @@ async function handleSendEmail() {
 }
 
 async function handleActivate() {
-  const email = document.getElementById('target-email').value;
-  const magicUrl = document.getElementById('magic-url').value;
-  if (!email || !magicUrl) return showToast('Email & URL wajib!', 'error');
+  const email = (document.getElementById('verif-email').value || document.getElementById('target-email').value || '').trim();
+  const magicUrl = document.getElementById('magic-url').value.trim();
+  if (!email || !magicUrl) return showToast('Email & link wajib!', 'error');
   if (!guardServerOnline('Alight Motion Verifikasi')) return;
   const resultBox = document.getElementById('result-box');
   const resultText = document.getElementById('result-text');
@@ -5551,10 +4886,15 @@ async function handleActivate() {
   try {
     const res = await fetch('/api/verif', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ email, url: magicUrl, username: loggedInUsername }) });
     const data = await res.json();
-    currentResultText = JSON.stringify(data, null, 2);
-    resultText.innerText = currentResultText;
-    if (data.success || !data.error) showToast('Verifikasi selesai!', 'success');
-    else showToast(data.error || 'Gagal', 'error');
+    if (data.success) {
+      currentResultText = '✅ ' + (data.message || 'Verifikasi berhasil!');
+      resultText.innerText = currentResultText;
+      showToast('Verifikasi berhasil!', 'success');
+    } else {
+      currentResultText = '❌ ' + (data.error || data.message || 'Verifikasi gagal.');
+      resultText.innerText = currentResultText;
+      showToast(data.error || data.message || 'Verifikasi gagal', 'error');
+    }
   } catch (err) {
     currentResultText = 'Error: ' + err.message;
     resultText.innerText = currentResultText;
@@ -5820,8 +5160,12 @@ const server = http.createServer(async (req, res) => {
       if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
       const cleanUser = username.toLowerCase();
       const allOrdersData = await getOrdersFromDb();
-      const myOrdersList = Object.values(allOrdersData).filter(o => o.username === cleanUser).sort((a, b) => b.timestamp - a.timestamp).slice(0, 100);
-      jsonResponse(res, 200, { success: true, orders: myOrdersList });
+      const myAllOrders = Object.values(allOrdersData).filter(o => o.username === cleanUser).sort((a, b) => b.timestamp - a.timestamp);
+      const myOrdersList = myAllOrders.slice(0, 100);
+      // Jumlah dihitung dari seluruh order (bukan dari 100 yang ditampilkan), jadi tetap akurat walau sudah ribuan
+      const counts = { total: myAllOrders.length, am: 0, hd: 0 };
+      for (const o of myAllOrders) { if (o.type === 'am') counts.am++; else if (o.type === 'hd') counts.hd++; }
+      jsonResponse(res, 200, { success: true, orders: myOrdersList, counts });
 
     } else if (parsedUrl.pathname === '/api/admin/orders' && req.method === 'GET') {
       const username = parsedUrl.searchParams.get('username');
@@ -5831,27 +5175,87 @@ const server = http.createServer(async (req, res) => {
       const orders = Object.values(allOrdersData).sort((a, b) => b.timestamp - a.timestamp).slice(0, 500);
       jsonResponse(res, 200, { success: true, orders });
 
-    } else if (Object.prototype.hasOwnProperty.call(API_SERVICES, parsedUrl.pathname) && req.method === 'OPTIONS') {
-      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-apikey, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST' });
-      res.end();
+    } else if (parsedUrl.pathname === '/api/feature-access' && req.method === 'GET') {
+      const featureId = parsedUrl.searchParams.get('feature') || 'capcutPro';
+      const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
+      const access = await getFeatureAccessFromDb();
+      const feature = access[featureId] || { enabled: false, vipOnly: false };
+      let userObj = username ? await getUserFromDb(username) : null;
+      const usedQuota = userObj && userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+      const totalQuota = userObj ? Number(userObj.baseQuota || BASE_QUOTA) + Number(userObj.bonusQuota || 0) : BASE_QUOTA;
+      const isVipActive = !!(userObj && userObj.isVipAccount && usedQuota < totalQuota);
+      jsonResponse(res, 200, { success:true, featureId, enabled:feature.enabled, vipOnly:feature.vipOnly, isVip:isVipActive, isAdmin:!!(userObj && userObj.isAdmin) });
 
-    } else if (Object.prototype.hasOwnProperty.call(API_SERVICES, parsedUrl.pathname) && (req.method === 'GET' || req.method === 'POST')) {
-      await handleApiRequest(req, res, parsedUrl, currentServerStatus);
+    } else if (parsedUrl.pathname === '/api/admin/feature-access' && req.method === 'GET') {
+      const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
+      const token = parsedUrl.searchParams.get('token') || '';
+      if (!(await validateSessionToken(username, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid.' });
+      const adminObj = await getUserFromDb(username);
+      if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
+      jsonResponse(res, 200, { success:true, features: await getFeatureAccessFromDb() });
 
-    } else if (['/api/apikey/status', '/api/apikey/create', '/api/apikey/revoke'].indexOf(parsedUrl.pathname) !== -1 && req.method === 'POST') {
-      // Kelola key hanya dengan sesi login yang sah
-      let p = {};
-      try { p = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {}
-      const cleanUser = String(p.username || '').toLowerCase();
-      if (!cleanUser || /[.#$\[\]\/\s]/.test(cleanUser) || !p.token || !(await validateSessionToken(cleanUser, p.token)) || !(await getUserFromDb(cleanUser))) {
-        return jsonResponse(res, 401, { success: false, message: 'Sesi berakhir, silakan login ulang.' });
+    } else if (parsedUrl.pathname === '/api/admin/feature-access' && req.method === 'POST') {
+      const body = await readBody(req);
+      const p = JSON.parse(body || '{}');
+      const username = String(p.username || '').toLowerCase();
+      if (!(await validateSessionToken(username, p.token || ''))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid.' });
+      const adminObj = await getUserFromDb(username);
+      if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
+      const defaults = getFeatureAccessDefaults();
+      if (!defaults[p.featureId]) return jsonResponse(res, 400, { success:false, message:'Fitur tidak dikenal.' });
+      const settings = await getFeatureAccessFromDb();
+      settings[p.featureId] = { enabled: !!p.enabled, vipOnly: !!p.vipOnly };
+      await saveFeatureAccessToDb(settings);
+      jsonResponse(res, 200, { success:true, message:'Pengaturan fitur diperbarui.', features:settings });
+
+    } else if (parsedUrl.pathname === '/api/capcut-pro' && req.method === 'GET') {
+      const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
+      const token = parsedUrl.searchParams.get('token') || '';
+      if (!username || !(await validateSessionToken(username, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      if (currentServerStatus !== 'online') return jsonResponse(res, 503, { success:false, message:'Server offline!' });
+      let quota;
+      try { quota = await consumeFeatureQuota(username, 'capcutPro'); }
+      catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
+      try {
+        const referral = String(parsedUrl.searchParams.get('referral') || 'referral').trim() || 'referral';
+        const apiUrl = CAPCUT_API_URL + '?referral=' + encodeURIComponent(referral) + '&apikey=' + encodeURIComponent(CAPCUT_API_KEY);
+        const apiResp = await externalJsonGet(apiUrl, 120000);
+        const u = await getUserFromDb(username);
+        const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
+        const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
+        jsonResponse(res, 200, { success:true, result:apiResp.data, quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+      } catch (apiErr) {
+        let refilled = false;
+        try { refilled = await refillQuotaIfNeeded(username, quota.quotaEntry); } catch (e) {}
+        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'CapCut Pro gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'CapCut Pro gagal: ' + apiErr.message });
       }
-      if (parsedUrl.pathname === '/api/apikey/create') {
-        const key = await apiCreateKey(cleanUser);
-        return jsonResponse(res, 200, Object.assign(await apiStatusFor(cleanUser), { newKey: key }));
+
+    } else if (parsedUrl.pathname === '/api/ngl-spam' && req.method === 'GET') {
+      const requester = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
+      const token = parsedUrl.searchParams.get('token') || '';
+      if (!requester || !(await validateSessionToken(requester, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      if (currentServerStatus !== 'online') return jsonResponse(res, 503, { success:false, message:'Server offline!' });
+      let quota;
+      try { quota = await consumeFeatureQuota(requester, 'nglSpam'); }
+      catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
+      const targetUsername = String(parsedUrl.searchParams.get('targetUsername') || '').trim().replace(/^@+/, '');
+      const message = String(parsedUrl.searchParams.get('message') || '').trim();
+      const countRaw = String(parsedUrl.searchParams.get('count') || '10').trim();
+      const count = Math.max(1, Math.min(100, Number(countRaw) || 10));
+      if (!targetUsername) { try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch(e) {} return jsonResponse(res, 400, { success:false, message:'Username NGL wajib diisi.' }); }
+      if (!message) { try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch(e) {} return jsonResponse(res, 400, { success:false, message:'Message wajib diisi.' }); }
+      try {
+        const apiUrl = NGL_API_URL + '?username=' + encodeURIComponent(targetUsername) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count) + '&apikey=' + encodeURIComponent(NGL_API_KEY);
+        const apiResp = await externalJsonGet(apiUrl, 120000);
+        const u = await getUserFromDb(requester);
+        const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
+        const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
+        jsonResponse(res, 200, { success:true, result:apiResp.data, quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+      } catch (apiErr) {
+        let refilled = false;
+        try { refilled = await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
+        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'NGL Spam gagal: ' + apiErr.message + '. Limit Request dikembalikan.' : 'NGL Spam gagal: ' + apiErr.message });
       }
-      if (parsedUrl.pathname === '/api/apikey/revoke') await apiRevokeKey(cleanUser);
-      jsonResponse(res, 200, await apiStatusFor(cleanUser));
 
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
       const username = parsedUrl.searchParams.get('username');
@@ -5924,130 +5328,6 @@ const server = http.createServer(async (req, res) => {
       const afterDataUrl = 'data:' + upResult.contentType + ';base64,' + upResult.buffer.toString('base64');
       jsonResponse(res, 200, { success: true, orderId, before: image, after: afterDataUrl, contentType: upResult.contentType, quotaInfo: { usedQuota: userObj.isAdmin || isVipActive ? usedQuota : usedQuota + 1, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
 
-
-    } else if (parsedUrl.pathname === '/api/tempmail/check-quota' && req.method === 'GET') {
-      const username = parsedUrl.searchParams.get('username');
-      if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
-      const cleanUser = username.toLowerCase();
-      await checkAndExpireBonusQuota(cleanUser);
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan' });
-      const now = Date.now();
-      const twentyFourHours = 24 * 60 * 60 * 1000;
-      /* Tidak ada reset harian: limit dihitung dari request tersisa. */
-      const isVipActive = false;
-      const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
-      const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-      if (userObj.isAdmin || isVipActive) return jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      if (usedQuota >= totalQuota) return jsonResponse(res, 200, { success: true, allowed: false, message: 'Limit request habis!', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-      jsonResponse(res, 200, { success: true, allowed: true, message: 'Limit request tersedia', quotaInfo: { usedQuota, bonusQuota: userObj.bonusQuota || 0, totalQuota } });
-
-    } else if (parsedUrl.pathname === '/api/tempmail/generate' && req.method === 'POST') {
-      const body = await readBody(req);
-      const { username } = JSON.parse(body || '{}');
-      const cleanUser = username ? String(username).toLowerCase() : '';
-      await checkAndExpireBonusQuota(cleanUser);
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 403, { success: false, message: 'User tidak valid!' });
-      if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Server offline!' });
-      if (tempMailLocks.has(cleanUser)) return jsonResponse(res, 429, { success: false, message: 'Permintaan sebelumnya masih diproses, tunggu sebentar.' });
-      tempMailLocks.add(cleanUser);
-      try {
-        const now = Date.now();
-        const twentyFourHours = 24 * 60 * 60 * 1000;
-        /* Tidak ada reset harian: limit dihitung dari request tersisa. */
-        const isVipActive = false;
-        const usedQuota = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
-        const totalQuota = (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0);
-        if (!userObj.isAdmin && !isVipActive && usedQuota >= totalQuota) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
-
-        const quotaEntry = 'tempmail_' + now + '_' + Math.random().toString(36).substring(2, 6);
-        if (!userObj.isAdmin && !isVipActive) {
-          if (!userObj.activatedEmails) userObj.activatedEmails = [];
-          userObj.activatedEmails.push(quotaEntry);
-          if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
-          if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
-          await saveUserToDb(cleanUser, userObj);
-          analyticsQuota(cleanUser, 10);
-        }
-
-        let entry;
-        let orderId;
-        try {
-          const created = await tempMailCreateAddress();
-          orderId = generateOrderId('TMAIL');
-          const emailId = 'tm_' + now + '_' + crypto.randomBytes(4).toString('hex');
-          entry = {
-            id: emailId, address: created.address, orderId,
-            createdAt: now, expiresAt: now + TEMPMAIL_EXPIRE_MIN * 60 * 1000,
-            messages: [], messageCount: 0, lastChecked: 0
-          };
-          await tempMailSaveEntry(cleanUser, entry);
-          await tempMailSetCurrent(cleanUser, { id: emailId, address: created.address, cookie: created.session.cookie || '', visitorId: created.session.visitorId, createdAt: now, expiresAt: entry.expiresAt });
-          await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'tempmail', detail: created.address, result: created.address, timestamp: now, quotaEntry });
-        } catch (tmErr) {
-          let refilled = false;
-          if (!userObj.isAdmin && !isVipActive) refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
-          const refreshedUser = await getUserFromDb(cleanUser);
-          const refreshedUsed = refreshedUser && refreshedUser.activatedEmails ? refreshedUser.activatedEmails.length : 0;
-          const errMsg = (tmErr && tmErr.message) ? tmErr.message : String(tmErr);
-          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'Temp mail gagal: ' + errMsg + '. Limit Request dikembalikan.' : 'Temp mail gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
-        }
-        tempMailTrimHistory(cleanUser);
-        jsonResponse(res, 200, { success: true, orderId, email: tempMailPublicEntry(entry, entry.id), quotaInfo: { usedQuota: userObj.isAdmin || isVipActive ? usedQuota : usedQuota + 1, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
-      } finally {
-        tempMailLocks.delete(cleanUser);
-      }
-
-    } else if (parsedUrl.pathname === '/api/tempmail/history' && req.method === 'GET') {
-      const username = parsedUrl.searchParams.get('username');
-      if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
-      const cleanUser = username.toLowerCase();
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan' });
-      const current = await tempMailGetCurrent(cleanUser);
-      const currentId = current ? current.id : '';
-      const all = await tempMailListHistory(cleanUser);
-      jsonResponse(res, 200, { success: true, currentId, history: all.slice(0, TEMPMAIL_MAX_HISTORY).map(e => tempMailPublicEntry(e, currentId)) });
-
-    } else if (parsedUrl.pathname === '/api/tempmail/inbox' && req.method === 'GET') {
-      const username = parsedUrl.searchParams.get('username');
-      if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
-      const cleanUser = username.toLowerCase();
-      const userObj = await getUserFromDb(cleanUser);
-      if (!userObj) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan' });
-      const current = await tempMailGetCurrent(cleanUser);
-      const targetId = parsedUrl.searchParams.get('id') || (current ? current.id : '');
-      if (!targetId) return jsonResponse(res, 200, { success: true, email: null, messages: [], live: false });
-      if (!/^[A-Za-z0-9_-]{1,64}$/.test(targetId)) return jsonResponse(res, 400, { success: false, message: 'ID email tidak valid' });
-      const entry = await tempMailGetEntry(cleanUser, targetId);
-      if (!entry) return jsonResponse(res, 404, { success: false, message: 'Email tidak ditemukan' });
-      const now = Date.now();
-      const isCurrent = !!current && current.id === entry.id;
-      const expired = now > (entry.expiresAt || 0);
-      const online = currentServerStatus === 'online' || !!userObj.isAdmin;
-      let live = false;
-      let liveError = null;
-      const lastTry = tempMailLastRefresh.get(cleanUser) || 0;
-      if (isCurrent && !expired && online && now - lastTry >= TEMPMAIL_REFRESH_COOLDOWN_MS) {
-        tempMailLastRefresh.set(cleanUser, now);
-        try {
-          const session = { cookie: current.cookie || '', visitorId: current.visitorId };
-          const fetched = await tempMailFetchInbox(session);
-          entry.messages = tempMailMerge(entry.messages, fetched);
-          entry.messageCount = entry.messages.length;
-          entry.lastChecked = now;
-          await tempMailSaveEntry(cleanUser, entry);
-          if ((session.cookie || '') !== (current.cookie || '')) {
-            current.cookie = session.cookie || '';
-            await tempMailSetCurrent(cleanUser, current);
-          }
-          live = true;
-        } catch (liveErr) {
-          liveError = liveErr && liveErr.message ? liveErr.message : 'Gagal mengambil inbox';
-        }
-      }
-      jsonResponse(res, 200, { success: true, email: tempMailPublicEntry(entry, current ? current.id : ''), live, liveError, messages: entry.messages || [], lastChecked: entry.lastChecked || 0 });
 
     } else if ((parsedUrl.pathname === '/api/transaction/create' || parsedUrl.pathname === '/api/transaction/upload-proof') && req.method === 'POST') {
       jsonResponse(res, 410, { success: false, message: 'Pembayaran manual sudah dihapus. Gunakan pembayaran QR.' });
@@ -6496,7 +5776,6 @@ const server = http.createServer(async (req, res) => {
       if (cleanTarget === 'adminbaguss') return jsonResponse(res, 400, { success: false, message: 'Admin utama tidak dapat dihapus!' });
       const targetUser = await getUserFromDb(cleanTarget);
       if (!targetUser) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan!' });
-      if (targetUser.apiKeyHash) await remove(ref(db, 'apiKeys/' + targetUser.apiKeyHash));
       await deleteUserFromDb(cleanTarget);
       const vipAccounts = await getVipAccountsFromDb();
       for (const [id, acc] of Object.entries(vipAccounts)) {
@@ -6577,10 +5856,6 @@ const server = http.createServer(async (req, res) => {
       if (!userData) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan.' });
       await saveUserToDb(cleanNew, userData);
       await set(ref(db, `users/${cleanOld}`), null);
-      if (userData.apiKeyHash) {
-        const keyRec = await apiGetKeyRecord(userData.apiKeyHash);
-        if (keyRec) { keyRec.username = cleanNew; await apiSaveKeyRecord(userData.apiKeyHash, keyRec); }
-      }
       await renameSessionUser(String(req.headers['authorization'] || '').replace(/^Bearer\s+/i, ''), cleanOld, cleanNew);
       jsonResponse(res, 200, { success: true, newUsername: cleanNew });
 
@@ -6814,10 +6089,11 @@ const server = http.createServer(async (req, res) => {
         analyticsQuota(cleanUser, 10);
       }
       try {
-        const result = await am.magiclink(email);
+        await am.magiclink(email);
+        const result = { success: true, message: 'Magic link berhasil dikirim.' };
         const orderId = generateOrderId('AM');
-        await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'am', detail: email, result: result ? JSON.stringify(result).substring(0, 300) : 'Magic link terkirim', timestamp: Date.now(), quotaEntry });
-        jsonResponse(res, 200, { success: true, orderId, result, quotaInfo: { usedQuota: userObj.activatedEmails.length, bonusQuota: userObj.bonusQuota, totalQuota: (userObj.baseQuota || BASE_QUOTA) + userObj.bonusQuota } });
+        await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'am', detail: email, result: 'Magic link berhasil dikirim', timestamp: Date.now(), quotaEntry });
+        jsonResponse(res, 200, { success: true, orderId, message: 'Magic link berhasil dikirim.', quotaInfo: { usedQuota: userObj.activatedEmails.length, bonusQuota: userObj.bonusQuota, totalQuota: (userObj.baseQuota || BASE_QUOTA) + userObj.bonusQuota } });
       } catch (apiErr) {
         const refilled = await refillQuotaIfNeeded(cleanUser, quotaEntry);
         const refreshedUser = await getUserFromDb(cleanUser);
@@ -6836,8 +6112,12 @@ const server = http.createServer(async (req, res) => {
       if (!email || !verifyUrl) return jsonResponse(res, 400, { error: 'Parameter email dan url diperlukan.' });
       // Verifikasi magic link GRATIS: tidak memakai / memotong limit request.
       // Limit request hanya terpakai saat mengirim magic link (/api/magiclink).
-      const result = await am.verif(email, verifyUrl);
-      jsonResponse(res, 200, result);
+      try {
+        await am.verif(email, verifyUrl);
+        jsonResponse(res, 200, { success: true, message: 'Verifikasi berhasil!' });
+      } catch (apiErr) {
+        jsonResponse(res, 200, { success: false, error: apiErr.message || 'Verifikasi gagal.' });
+      }
 
     } else {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -6858,8 +6138,7 @@ server.listen(PORT, () => {
   console.log('║  ✨ FITUR AKTIF:                                             ║');
   console.log('║  🎨 Alight Motion Premium                                    ║');
   console.log('║  🖼️  HD Foto Generator (Sebelum/Sesudah)                      ║');
-  console.log('║  📧 Temp Mail (Riwayat Email + Inbox Terbaru)                ║');
-  console.log('║  🔑 API Key (HD Foto & Temp Mail)                            ║');
+  console.log('║  ✨ CapCut Pro + kontrol akses VIP                             ║');
   console.log('║  🛒 VIP Shop & Transaksi                                     ║');
   console.log('║  📲 Bayar QR Otomatis + Aktivasi VIP Otomatis                ║');
   console.log('║  💬 Chat Global & Orderan                                    ║');
