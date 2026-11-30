@@ -85,12 +85,19 @@ const FEATURE_ACCESS_DEFAULTS = {
   request: { enabled: true, vipOnly: false },
   contact: { enabled: true, vipOnly: false }
 };
+// Hanya 4 fitur ini yang bisa dikontrol admin: AM, HD Foto, CapCut, NGL.
+const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'capcutPro', 'nglSpam'];
+function resolveFeatureId(id) {
+  const s = String(id || '').toLowerCase();
+  return ADMIN_CONTROLLABLE_FEATURES.find(f => f.toLowerCase() === s) || null;
+}
 function getFeatureAccessDefaults() { return JSON.parse(JSON.stringify(FEATURE_ACCESS_DEFAULTS)); }
 async function getFeatureAccessFromDb() {
   const snapshot = await get(child(ref(db), 'settings/featureAccess'));
   const saved = snapshot.exists() ? snapshot.val() : {};
   const defaults = getFeatureAccessDefaults();
   Object.keys(defaults).forEach(id => {
+    if (!ADMIN_CONTROLLABLE_FEATURES.includes(id)) return;
     const item = saved && saved[id] ? saved[id] : {};
     defaults[id] = { enabled: item.enabled !== undefined ? !!item.enabled : defaults[id].enabled, vipOnly: item.vipOnly !== undefined ? !!item.vipOnly : defaults[id].vipOnly };
   });
@@ -2949,8 +2956,8 @@ async function loadAdminFeatureAccess() {
     const res = await fetch('/api/admin/feature-access?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal');
-    const featureOrder = ['generator','hdfoto','capcutpro','nglSpam','orders','vipshop','chat','profile','announcement','request','contact'];
-    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', capcutpro:'CapCut Pro', nglSpam:'NGL Spam', orders:'Orderan Saya', vipshop:'Beli VIP', chat:'Chat Global', profile:'Profil Akun', announcement:'Pengumuman', request:'Request Fitur', contact:'Hubungi Kami' };
+    const featureOrder = ['generator','hdfoto','capcutPro','nglSpam'];
+    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', capcutPro:'CapCut Pro', nglSpam:'NGL Spam' };
     box.innerHTML = featureOrder.map(id => {
       const f = data.features[id] || {enabled:true,vipOnly:false};
       return '<div style="padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;"><div><b>' + escapeHtml(names[id] || id) + '</b><div style="font-size:9.5px;color:var(--text-2);">Atur akses fitur user</div></div><span class="badge ' + (f.enabled ? 'badge-ok' : 'badge-err') + '">' + (f.enabled ? 'AKTIF' : 'MATI') + (f.vipOnly ? ' • VIP' : '') + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px;"><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,false)">Semua User</button><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,true)">VIP Saja</button><button class="btn btn-ghost btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',false,' + (!!f.vipOnly) + ')">Nonaktifkan</button></div></div>';
@@ -5176,7 +5183,8 @@ const server = http.createServer(async (req, res) => {
       jsonResponse(res, 200, { success: true, orders });
 
     } else if (parsedUrl.pathname === '/api/feature-access' && req.method === 'GET') {
-      const featureId = parsedUrl.searchParams.get('feature') || 'capcutPro';
+      const rawFeatureId = parsedUrl.searchParams.get('feature') || 'capcutPro';
+      const featureId = resolveFeatureId(rawFeatureId) || rawFeatureId;
       const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
       const access = await getFeatureAccessFromDb();
       const feature = access[featureId] || { enabled: false, vipOnly: false };
@@ -5201,10 +5209,10 @@ const server = http.createServer(async (req, res) => {
       if (!(await validateSessionToken(username, p.token || ''))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid.' });
       const adminObj = await getUserFromDb(username);
       if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
-      const defaults = getFeatureAccessDefaults();
-      if (!defaults[p.featureId]) return jsonResponse(res, 400, { success:false, message:'Fitur tidak dikenal.' });
+      const featureKey = resolveFeatureId(p.featureId);
+      if (!featureKey) return jsonResponse(res, 400, { success:false, message:'Fitur ini tidak bisa diatur admin. Hanya AM, HD Foto, CapCut, dan NGL.' });
       const settings = await getFeatureAccessFromDb();
-      settings[p.featureId] = { enabled: !!p.enabled, vipOnly: !!p.vipOnly };
+      settings[featureKey] = { enabled: !!p.enabled, vipOnly: !!p.vipOnly };
       await saveFeatureAccessToDb(settings);
       jsonResponse(res, 200, { success:true, message:'Pengaturan fitur diperbarui.', features:settings });
 
@@ -5264,6 +5272,7 @@ const server = http.createServer(async (req, res) => {
       await checkAndExpireBonusQuota(cleanUser);
       const userObj = await getUserFromDb(cleanUser);
       if (!userObj) return jsonResponse(res, 404, { success: false, message: 'User tidak ditemukan' });
+      try { await checkFeatureAccessForUser(cleanUser, 'hdfoto'); } catch (e) { return jsonResponse(res, 200, { success: true, allowed: false, message: e.message }); }
       const now = Date.now();
       const twentyFourHours = 24 * 60 * 60 * 1000;
       /* Tidak ada reset harian: limit dihitung dari request tersisa. */
@@ -5281,6 +5290,7 @@ const server = http.createServer(async (req, res) => {
       await checkAndExpireBonusQuota(cleanUser);
       const userObj = await getUserFromDb(cleanUser);
       if (!userObj) return jsonResponse(res, 403, { success: false, message: 'User tidak valid!' });
+      try { await checkFeatureAccessForUser(cleanUser, 'hdfoto'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Server offline!' });
 
       const imgMatch = typeof image === 'string' ? image.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+\/=]+)$/i) : null;
@@ -6071,6 +6081,7 @@ const server = http.createServer(async (req, res) => {
       await checkAndExpireBonusQuota(cleanUser);
       const userObj = await getUserFromDb(cleanUser);
       if (!userObj) return jsonResponse(res, 400, { success: false, message: 'User tidak ditemukan.' });
+      try { await checkFeatureAccessForUser(cleanUser, 'generator'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Server offline!' });
       const now = Date.now();
       const twentyFourHours = 24 * 60 * 60 * 1000;
@@ -6108,6 +6119,7 @@ const server = http.createServer(async (req, res) => {
       await checkAndExpireBonusQuota(cleanUser);
       let userObj = cleanUser ? await getUserFromDb(cleanUser) : null;
       if (!userObj) return jsonResponse(res, 403, { error: 'User tidak valid.' });
+      try { await checkFeatureAccessForUser(cleanUser, 'generator'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, error: e.message, message: e.message }); }
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { error: 'Server offline.' });
       if (!email || !verifyUrl) return jsonResponse(res, 400, { error: 'Parameter email dan url diperlukan.' });
       // Verifikasi magic link GRATIS: tidak memakai / memotong limit request.
