@@ -1152,19 +1152,22 @@ setInterval(async () => {
   } catch (e) { console.error('[ONLINE CLEANUP]', e.message); }
 }, ONLINE_CLEANUP_INTERVAL);
 
-// ====== ALIGHT MOTION API ======
+// ====== ALIGHT MOTION ======
 const AM_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36';
 
-// Request GET ke API varhad.me (setara: curl -X GET "<url>" -H "Accept: application/json")
-const AM_API_BASE = 'https://api.varhad.me';
-function amRequest(method, apiPath, query) {
+// ====== API KYZZNEKOO (kirim magic link & verifikasi link) ======
+// Memakai config.base + config.kyzznekooApiKey. Path endpoint bisa diubah lewat environment variable.
+const KYZZ_MAGIC_PATH = process.env.KYZZ_MAGIC_PATH || '/api/alightmotion/magiclink';
+const KYZZ_VERIF_PATH = process.env.KYZZ_VERIF_PATH || '/api/alightmotion/verif';
+function kyzzRequest(method, apiPath, query) {
   return new Promise((resolve, reject) => {
-    const u = new URL(AM_API_BASE + apiPath);
+    let u;
+    try { u = new URL(config.base + apiPath); } catch (e) { return reject(safeErr('Konfigurasi API tidak valid')); }
     if (query) Object.keys(query).forEach(k => u.searchParams.set(k, query[k]));
     const req = https.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || 443,
       path: u.pathname + u.search, method,
-      headers: { 'Accept': 'application/json' },
+      headers: { 'Accept': 'application/json', 'X-apikey': config.kyzznekooApiKey, 'User-Agent': AM_UA },
       timeout: 60000
     }, (res) => {
       const chunks = [];
@@ -1177,21 +1180,15 @@ function amRequest(method, apiPath, query) {
       });
     });
     req.on('timeout', () => req.destroy(new Error('Timeout')));
-    req.on('error', (e) => { console.error('[AM API] Koneksi gagal:', e && e.message); reject(safeErr('Tidak dapat terhubung ke server, coba lagi nanti')); });
+    req.on('error', (e) => { console.error('[KYZZ API] Koneksi gagal:', e && e.message); reject(safeErr('Tidak dapat terhubung ke server, coba lagi nanti')); });
     req.end();
   });
 }
 
-// Deteksi status dari respon API: true = berhasil, false = gagal.
-// Respon mentah API hanya dicatat di log server dan TIDAK dikirim ke user.
-function amParseOk(r) {
-  return !!r && apiIsSuccess(r.httpStatus, r.data);
-}
-
-function amCheck(r, failMsg) {
-  const ok = amParseOk(r);
+function kyzzCheck(r, failMsg) {
+  const ok = !!r && apiIsSuccess(r.httpStatus, r.data);
   if (!ok) {
-    console.error('[AM API] GAGAL', r && r.httpStatus, JSON.stringify(r && r.data).substring(0, 300));
+    console.error('[KYZZ API] GAGAL', r && r.httpStatus, JSON.stringify(r && r.data).substring(0, 300));
     throw safeErr(failMsg);
   }
   return { ok: true };
@@ -1199,16 +1196,16 @@ function amCheck(r, failMsg) {
 
 const am = {
   async magiclink(email) {
-    if (!email || !email.includes("@") || !email.includes(".")) throw safeErr("Email tidak valid.");
-    email = String(email).trim();
-    const r = await amRequest('GET', '/tools/amprem/verif/email', { email });
-    return amCheck(r, 'Magic link gagal dikirim.');
-  },
-  async verif(email, url) {
     email = String(email || '').trim();
+    if (!email || !email.includes('@') || !email.includes('.')) throw safeErr('Email tidak valid.');
+    const r = await kyzzRequest('GET', KYZZ_MAGIC_PATH, { email });
+    return kyzzCheck(r, 'Magic link gagal dikirim.');
+  },
+  async verif(url) {
     url = String(url || '').trim();
-    const r = await amRequest('GET', '/tools/amprem/verif/link', { email, link: url });
-    return amCheck(r, 'Verifikasi gagal.');
+    if (!url) throw safeErr('Link verifikasi tidak valid.');
+    const r = await kyzzRequest('GET', KYZZ_VERIF_PATH, { link: url });
+    return kyzzCheck(r, 'Verifikasi gagal.');
   }
 };
 
@@ -1963,16 +1960,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="divider"></div>
         <div>
           <div class="section-head" style="color:var(--ok);"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>Verifikasi Magic URL</div>
-          <div style="display:flex; flex-direction:column; gap:12px; margin-top:4px;">
-            <div>
-              <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px;"><span class="mono" style="font-size:12.5px; font-weight:700;">email <span style="color:var(--err,#e11d48);">*</span></span><span style="font-size:11px; color:var(--text-2);">Email address (required)</span></div>
-              <input type="email" id="verif-email" placeholder="Masukkan email..." class="inp" autocomplete="off">
-            </div>
-            <div>
-              <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:6px;"><span class="mono" style="font-size:12.5px; font-weight:700;">link <span style="color:var(--err,#e11d48);">*</span></span><span style="font-size:11px; color:var(--text-2);">Alight link (required)</span></div>
-              <input type="text" id="magic-url" placeholder="Masukkan link..." class="inp mono" style="font-size:11.5px;" autocomplete="off">
-            </div>
-          </div>
+          <input type="text" id="magic-url" placeholder="https://alight-creative..." class="inp mono" style="font-size:11.5px;" autocomplete="off">
         </div>
         <button onclick="handleActivate()" class="btn btn-ok">Verifikasi Sekarang</button>
       </div>
@@ -4891,7 +4879,6 @@ async function handleSendEmail() {
       sendText.innerText = 'Kirim Magic Link';
       currentResultText = '✅ ' + (data.message || 'Magic link berhasil dikirim.');
       resultText.innerText = currentResultText;
-      try { document.getElementById('verif-email').value = email; } catch (e) {}
       if (data.orderId) showToast('✅ Order ID: ' + data.orderId, 'order', 5000);
       else showToast('Magic link terkirim!', 'success');
       if (!isAdminUser && data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
@@ -4914,15 +4901,14 @@ async function handleSendEmail() {
 }
 
 async function handleActivate() {
-  const email = (document.getElementById('verif-email').value || document.getElementById('target-email').value || '').trim();
   const magicUrl = document.getElementById('magic-url').value.trim();
-  if (!email || !magicUrl) return showToast('Email & link wajib!', 'error');
+  if (!magicUrl) return showToast('Link wajib diisi!', 'error');
   if (!guardServerOnline('Alight Motion Verifikasi')) return;
   const resultBox = document.getElementById('result-box');
   const resultText = document.getElementById('result-text');
   resultBox.classList.remove('hide'); resultText.innerText = '⏳ Memverifikasi...';
   try {
-    const res = await fetch('/api/verif', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ email, url: magicUrl, username: loggedInUsername }) });
+    const res = await fetch('/api/verif', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url: magicUrl, username: loggedInUsername }) });
     const data = await res.json();
     if (data.success) {
       currentResultText = '✅ ' + (data.message || 'Verifikasi berhasil!');
@@ -6146,18 +6132,18 @@ const server = http.createServer(async (req, res) => {
 
     } else if (parsedUrl.pathname === '/api/verif' && req.method === 'POST') {
       const body = await readBody(req);
-      const { email, url: verifyUrl, username } = JSON.parse(body);
+      const { url: verifyUrl, username } = JSON.parse(body);
       const cleanUser = username ? String(username).toLowerCase() : '';
       await checkAndExpireBonusQuota(cleanUser);
       let userObj = cleanUser ? await getUserFromDb(cleanUser) : null;
       if (!userObj) return jsonResponse(res, 403, { error: 'User tidak valid.' });
       try { await checkFeatureAccessForUser(cleanUser, 'generator'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, error: e.message, message: e.message }); }
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { error: 'Server offline.' });
-      if (!email || !verifyUrl) return jsonResponse(res, 400, { error: 'Parameter email dan url diperlukan.' });
+      if (!verifyUrl) return jsonResponse(res, 400, { error: 'Parameter url diperlukan.' });
       // Verifikasi magic link GRATIS: tidak memakai / memotong limit request.
       // Limit request hanya terpakai saat mengirim magic link (/api/magiclink).
       try {
-        await am.verif(email, verifyUrl);
+        await am.verif(verifyUrl);
         jsonResponse(res, 200, { success: true, message: 'Verifikasi berhasil!' });
       } catch (apiErr) {
         jsonResponse(res, 200, { success: false, error: publicErr(apiErr, 'Verifikasi gagal') });
