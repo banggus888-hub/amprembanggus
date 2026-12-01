@@ -2874,6 +2874,7 @@ function toggleMenu() {
 }
 
 function switchView(viewName) {
+  if (isFeatureHidden(VIEW_FEATURE_ID[viewName])) viewName = getFallbackView();
   currentView = viewName;
   featureUrlSync(viewName);
   document.body.classList.toggle('chat-wide', viewName === 'chat');
@@ -2916,7 +2917,7 @@ async function loadCapcutAccess() {
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
     textEl.innerText = data.vipOnly ? '⭐ Khusus VIP' : '✓ Tersedia untuk user';
-    if (!data.enabled && !isAdminUser) { btn.disabled = true; btn.innerText = 'Fitur sedang dinonaktifkan'; }
+    if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
     else if (data.vipOnly && !isVipUser && !isAdminUser) { btn.disabled = true; btn.innerText = '🔒 Khusus VIP'; }
     else { btn.disabled = false; btn.innerText = '🚀 Aktifkan CapCut Pro'; }
   } catch (e) { textEl.innerText = 'Gagal memuat akses'; }
@@ -2952,7 +2953,7 @@ async function loadNglAccess() {
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
     textEl.innerText = data.vipOnly ? '⭐ Khusus VIP' : '✓ Tersedia untuk user';
-    if (!data.enabled && !isAdminUser) { btn.disabled = true; btn.innerText = 'Fitur sedang dinonaktifkan'; }
+    if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
     else if (data.vipOnly && !data.isVip && !isAdminUser) { btn.disabled = true; btn.innerText = '🔒 Khusus VIP'; }
     else { btn.disabled = false; btn.innerText = '🚀 Kirim NGL Spam'; }
   } catch (e) { textEl.innerText = 'Gagal memuat akses'; }
@@ -2985,6 +2986,56 @@ async function handleNglSpam() {
   finally { loading.classList.add('hide'); btn.disabled = false; loadNglAccess(); }
 }
 
+// ====== VISIBILITAS FITUR OTOMATIS ======
+// Fitur yang dinonaktifkan admin langsung hilang (menu + halaman) tanpa pesan "fitur dinonaktifkan".
+const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', capcutpro:'capcutPro', nglSpam:'nglSpam' };
+const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'capcutpro', 'nglSpam'];
+const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', capcutpro:'section-capcutpro', nglSpam:'section-nglSpam' };
+let featureAccessMap = null;
+let featureVisibilityTimer = null;
+
+function isFeatureHidden(featureId) {
+  if (!featureId || isAdminUser || !featureAccessMap) return false;
+  var f = featureAccessMap[featureId];
+  return !!(f && f.enabled === false);
+}
+
+function getFallbackView() {
+  for (var i = 0; i < FEATURE_VIEW_ORDER.length; i++) {
+    var v = FEATURE_VIEW_ORDER[i];
+    if (!isFeatureHidden(VIEW_FEATURE_ID[v])) return v;
+  }
+  return 'profile';
+}
+
+function applyFeatureVisibility() {
+  FEATURE_VIEW_ORDER.forEach(function(v) {
+    var hidden = isFeatureHidden(VIEW_FEATURE_ID[v]);
+    document.querySelectorAll('[data-nav="' + v + '"]').forEach(function(el) { el.style.display = hidden ? 'none' : ''; });
+    if (hidden) {
+      var sec = document.getElementById(FEATURE_SECTION_IDS[v]);
+      if (sec) sec.classList.add('hide');
+      if (currentView === v) openFeatureView(getFallbackView());
+    }
+  });
+}
+
+async function refreshFeatureVisibility() {
+  if (!loggedInUsername) return;
+  try {
+    const res = await fetch('/api/feature-access?all=1&username=' + encodeURIComponent(loggedInUsername));
+    const data = await res.json();
+    if (data && data.success && data.features) { featureAccessMap = data.features; applyFeatureVisibility(); }
+  } catch (e) {}
+}
+
+function startFeatureVisibilityPolling() {
+  if (featureVisibilityTimer) clearInterval(featureVisibilityTimer);
+  featureVisibilityTimer = setInterval(function() {
+    if (typeof isPageVisible === 'undefined' || isPageVisible) refreshFeatureVisibility();
+  }, 8000);
+}
+
 async function loadAdminFeatureAccess() {
   const box = document.getElementById('admin-feature-access-list');
   if (!box || !isAdminUser) return;
@@ -3008,6 +3059,7 @@ async function saveFeatureAccess(featureId, enabled, vipOnly) {
     if (!data.success) throw new Error(data.message || 'Gagal menyimpan');
     showToast('Pengaturan fitur disimpan', 'success');
     loadAdminFeatureAccess();
+    refreshFeatureVisibility();
   } catch (e) { showToast(e.message || 'Gagal', 'error'); }
 }
 
@@ -3042,6 +3094,7 @@ function openFeatureView(viewName) {
 function applyFeatureRoute() {
   var view = FEATURE_ROUTE_MAP[normalizeClientFeaturePath(location.pathname)];
   if (!view) return;
+  if (isFeatureHidden(VIEW_FEATURE_ID[view])) view = getFallbackView();
   if ((view === 'admin' || view === 'analytics') && !isAdminUser) {
     showToast('Akses ditolak!', 'error');
     try { history.replaceState({ view: 'generator' }, '', FEATURE_PATHS.generator); } catch (e) {}
@@ -3565,7 +3618,8 @@ function applySession(data) {
   if (data.isAdmin) { roleBadge.className = 'badge badge-warn'; roleBadge.innerText = '👑 Admin'; document.getElementById('nav-admin-btn').classList.remove('hide'); document.getElementById('nav-analytics-btn').classList.remove('hide'); }
   else if (data.isVip) { roleBadge.className = 'badge badge-accent'; roleBadge.innerText = '⭐ VIP'; }
   else { roleBadge.className = 'badge badge-muted'; roleBadge.innerText = 'User'; }
-  try { applyFeatureRoute(); } catch (e) {}
+  refreshFeatureVisibility().then(function() { try { applyFeatureRoute(); } catch (e) {} }, function() { try { applyFeatureRoute(); } catch (e) {} });
+  startFeatureVisibilityPolling();
 }
 
 async function checkSavedSession() {
@@ -5217,6 +5271,13 @@ const server = http.createServer(async (req, res) => {
       const allOrdersData = await getOrdersFromDb();
       const orders = Object.values(allOrdersData).sort((a, b) => b.timestamp - a.timestamp).slice(0, 500);
       jsonResponse(res, 200, { success: true, orders });
+
+    } else if (parsedUrl.pathname === '/api/feature-access' && req.method === 'GET' && parsedUrl.searchParams.get('all')) {
+      // Daftar status semua fitur yang bisa diatur admin (dipakai klien untuk menyembunyikan fitur yang dimatikan secara otomatis)
+      const allAccess = await getFeatureAccessFromDb();
+      const visible = {};
+      ADMIN_CONTROLLABLE_FEATURES.forEach(id => { visible[id] = { enabled: !!allAccess[id].enabled, vipOnly: !!allAccess[id].vipOnly }; });
+      jsonResponse(res, 200, { success:true, features: visible });
 
     } else if (parsedUrl.pathname === '/api/feature-access' && req.method === 'GET') {
       const rawFeatureId = parsedUrl.searchParams.get('feature') || 'capcutPro';
