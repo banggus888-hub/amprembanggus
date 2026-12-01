@@ -885,10 +885,12 @@ setTimeout(sweepExpiredBonusQuotas, 15 * 1000);
 setInterval(sweepExpiredBonusQuotas, 10 * 60 * 1000);
 
 // ====== HD FOTO (UPSCALE) - tanpa dependensi tambahan ======
-const UPSCALE_ENDPOINT = 'https://api.nexadev.my.id/api/upscale1';
-const UPSCALE_RESOLUSI = 4;
+const UPSCALE_ENDPOINT = 'https://api.izzxd.my.id/api/tools/upscale';
+// API key dapat dipindahkan ke environment variable UPSCALE_API_KEY untuk keamanan.
+const UPSCALE_API_KEY = String(process.env.UPSCALE_API_KEY || 'izzxd-i3fvfjr');
+const UPSCALE_RESOLUSI = 4; // dikirim ke API sebagai parameter scale
 
-// Penyimpanan sementara agar gambar upload user punya URL publik (API upscale butuh parameter ?url=)
+// Penyimpanan sementara agar gambar upload user punya URL publik (API upscale butuh parameter ?image=)
 const hdTempImages = new Map();
 function hdTempStore(buffer, contentType) {
   const token = crypto.randomBytes(16).toString('hex');
@@ -1026,7 +1028,7 @@ async function upscaleImage(input, meta) {
     }
 
     const resolusi = meta.resolusi || UPSCALE_RESOLUSI;
-    const callApi = (u) => httpRequestBuffer(UPSCALE_ENDPOINT + '?url=' + encodeURIComponent(u) + '&resolusi=' + encodeURIComponent(resolusi), { method: 'GET', headers: { 'Accept': '*/*' }, timeout: 180000 }, 3);
+    const callApi = (u) => httpRequestBuffer(UPSCALE_ENDPOINT + '?image=' + encodeURIComponent(u) + '&scale=' + encodeURIComponent(resolusi) + '&apikey=' + encodeURIComponent(UPSCALE_API_KEY), { method: 'GET', headers: { 'Accept': '*/*' }, timeout: 180000 }, 3);
 
     let resp = await callApi(imageUrl);
 
