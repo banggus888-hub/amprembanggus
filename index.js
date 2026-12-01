@@ -1157,17 +1157,21 @@ const AM_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, lik
 
 // ====== API KYZZNEKOO (kirim magic link & verifikasi link) ======
 // Memakai config.base + config.kyzznekooApiKey. Path endpoint bisa diubah lewat environment variable.
-const KYZZ_MAGIC_PATH = process.env.KYZZ_MAGIC_PATH || '/api/alightmotion/magiclink';
-const KYZZ_VERIF_PATH = process.env.KYZZ_VERIF_PATH || '/api/alightmotion/verif';
-function kyzzRequest(method, apiPath, query) {
+const KYZZ_MAGIC_PATH = process.env.KYZZ_MAGIC_PATH || '/api/alightmotion/v5/magiclink';
+const KYZZ_VERIF_PATH = process.env.KYZZ_VERIF_PATH || '/api/alightmotion/v5/verif';
+function kyzzRequest(method, apiPath, query, body) {
   return new Promise((resolve, reject) => {
     let u;
     try { u = new URL(config.base + apiPath); } catch (e) { return reject(safeErr('Konfigurasi API tidak valid')); }
     if (query) Object.keys(query).forEach(k => u.searchParams.set(k, query[k]));
+    const payload = body ? JSON.stringify(body) : null;
     const req = https.request({
       protocol: u.protocol, hostname: u.hostname, port: u.port || 443,
       path: u.pathname + u.search, method,
-      headers: { 'Accept': 'application/json', 'X-apikey': config.kyzznekooApiKey, 'User-Agent': AM_UA },
+      headers: Object.assign(
+        { 'Accept': 'application/json', 'X-apikey': config.kyzznekooApiKey, 'User-Agent': AM_UA },
+        payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}
+      ),
       timeout: 60000
     }, (res) => {
       const chunks = [];
@@ -1181,15 +1185,26 @@ function kyzzRequest(method, apiPath, query) {
     });
     req.on('timeout', () => req.destroy(new Error('Timeout')));
     req.on('error', (e) => { console.error('[KYZZ API] Koneksi gagal:', e && e.message); reject(safeErr('Tidak dapat terhubung ke server, coba lagi nanti')); });
+    if (payload) req.write(payload);
     req.end();
   });
 }
 
+const KYZZ_DEBUG = process.env.KYZZ_DEBUG === '1';
+function kyzzHint(code) {
+  if (code === 401 || code === 403) return 'API key kyzznekoo salah / expired / tidak punya akses';
+  if (code === 404) return 'path endpoint salah (cek KYZZ_MAGIC_PATH)';
+  if (code === 429) return 'kena rate limit dari API';
+  if (code >= 500) return 'server API kyzznekoo sedang error / down';
+  if (code >= 200 && code < 300) return 'HTTP sukses tapi isi respon berflag gagal (status:false), lihat body di log';
+  return 'tidak diketahui';
+}
 function kyzzCheck(r, failMsg) {
   const ok = !!r && apiIsSuccess(r.httpStatus, r.data);
   if (!ok) {
-    console.error('[KYZZ API] GAGAL', r && r.httpStatus, JSON.stringify(r && r.data).substring(0, 300));
-    throw safeErr(failMsg);
+    const code = r && r.httpStatus;
+    console.error('[KYZZ API] GAGAL HTTP', code, '=>', kyzzHint(code), '| body:', JSON.stringify(r && r.data).substring(0, 500));
+    throw safeErr(KYZZ_DEBUG ? failMsg.replace(/\.+$/, '') + ' [HTTP ' + code + ': ' + kyzzHint(code) + ']' : failMsg);
   }
   return { ok: true };
 }
@@ -1201,10 +1216,12 @@ const am = {
     const r = await kyzzRequest('GET', KYZZ_MAGIC_PATH, { email });
     return kyzzCheck(r, 'Magic link gagal dikirim.');
   },
-  async verif(url) {
+  async verif(url, email) {
     url = String(url || '').trim();
+    email = String(email || '').trim();
     if (!url) throw safeErr('Link verifikasi tidak valid.');
-    const r = await kyzzRequest('GET', KYZZ_VERIF_PATH, { link: url });
+    if (!email || !email.includes('@') || !email.includes('.')) throw safeErr('Email tidak valid.');
+    const r = await kyzzRequest('POST', KYZZ_VERIF_PATH, null, { url, email });
     return kyzzCheck(r, 'Verifikasi gagal.');
   }
 };
@@ -4902,13 +4919,15 @@ async function handleSendEmail() {
 
 async function handleActivate() {
   const magicUrl = document.getElementById('magic-url').value.trim();
+  const verifEmail = document.getElementById('target-email').value.trim();
   if (!magicUrl) return showToast('Link wajib diisi!', 'error');
+  if (!verifEmail) return showToast('Email wajib diisi!', 'error');
   if (!guardServerOnline('Alight Motion Verifikasi')) return;
   const resultBox = document.getElementById('result-box');
   const resultText = document.getElementById('result-text');
   resultBox.classList.remove('hide'); resultText.innerText = '⏳ Memverifikasi...';
   try {
-    const res = await fetch('/api/verif', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url: magicUrl, username: loggedInUsername }) });
+    const res = await fetch('/api/verif', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ url: magicUrl, email: verifEmail, username: loggedInUsername }) });
     const data = await res.json();
     if (data.success) {
       currentResultText = '✅ ' + (data.message || 'Verifikasi berhasil!');
@@ -6132,7 +6151,7 @@ const server = http.createServer(async (req, res) => {
 
     } else if (parsedUrl.pathname === '/api/verif' && req.method === 'POST') {
       const body = await readBody(req);
-      const { url: verifyUrl, username } = JSON.parse(body);
+      const { url: verifyUrl, email: verifyEmail, username } = JSON.parse(body);
       const cleanUser = username ? String(username).toLowerCase() : '';
       await checkAndExpireBonusQuota(cleanUser);
       let userObj = cleanUser ? await getUserFromDb(cleanUser) : null;
@@ -6140,10 +6159,11 @@ const server = http.createServer(async (req, res) => {
       try { await checkFeatureAccessForUser(cleanUser, 'generator'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, error: e.message, message: e.message }); }
       if (currentServerStatus !== 'online' && !userObj.isAdmin) return jsonResponse(res, 403, { error: 'Server offline.' });
       if (!verifyUrl) return jsonResponse(res, 400, { error: 'Parameter url diperlukan.' });
+      if (!verifyEmail) return jsonResponse(res, 400, { error: 'Parameter email diperlukan.' });
       // Verifikasi magic link GRATIS: tidak memakai / memotong limit request.
       // Limit request hanya terpakai saat mengirim magic link (/api/magiclink).
       try {
-        await am.verif(verifyUrl);
+        await am.verif(verifyUrl, verifyEmail);
         jsonResponse(res, 200, { success: true, message: 'Verifikasi berhasil!' });
       } catch (apiErr) {
         jsonResponse(res, 200, { success: false, error: publicErr(apiErr, 'Verifikasi gagal') });
