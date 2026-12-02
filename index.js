@@ -1089,8 +1089,16 @@ async function upscaleImage(input, meta) {
 // ====== HD VIDEO (FFMPEG) ======
 // Memakai limit request yang sama dengan fitur lain (1 proses sukses = 1 poin limit = 10 request).
 // ffmpeg diambil dari paket @ffmpeg-installer/ffmpeg; jika tidak ada, dipakai ffmpeg sistem (atau env FFMPEG_PATH).
+// FFmpeg untuk Vercel: gunakan binary dari npm package ffmpeg-static.
+// FFMPEG_PATH tetap didukung untuk server lain yang menyediakan binary FFmpeg sendiri.
 let HV_FFMPEG = process.env.FFMPEG_PATH || null;
-if (!HV_FFMPEG) { try { HV_FFMPEG = require('@ffmpeg-installer/ffmpeg').path; } catch (e) { HV_FFMPEG = 'ffmpeg'; } }
+if (!HV_FFMPEG) {
+  try {
+    HV_FFMPEG = require('ffmpeg-static');
+  } catch (e) {
+    HV_FFMPEG = 'ffmpeg';
+  }
+}
 const HV_MAX_BYTES = 50 * 1024 * 1024;
 const HV_MAX_SECONDS = 60;
 const HV_MAX_PIXELS = 1920 * 1080;
