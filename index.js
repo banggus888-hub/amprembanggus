@@ -1099,7 +1099,8 @@ if (!HV_FFMPEG) {
     HV_FFMPEG = 'ffmpeg';
   }
 }
-const HV_MAX_BYTES = 50 * 1024 * 1024;
+const HV_MAX_DIRECT_BYTES = 4 * 1024 * 1024; // Batas aman body request langsung ke Vercel
+const HV_MAX_URL_BYTES = 200 * 1024 * 1024; // Video besar gunakan URL
 const HV_MAX_SECONDS = 60;
 const HV_MAX_PIXELS = 1920 * 1080;
 const HV_TIMEOUT_MS = 8 * 60 * 1000;
@@ -1140,6 +1141,72 @@ function saveRequestToFile(req, filePath, maxBytes) {
     req.on('end', () => { if (!failed) out.end(() => resolve(size)); });
     req.on('error', (e) => fail(e));
     out.on('error', (e) => fail(e));
+  });
+}
+
+function isUnsafeRemoteVideoHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0') return true;
+  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    if (a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return true;
+  }
+  return false;
+}
+
+function downloadRemoteVideoToFile(urlStr, filePath, maxBytes, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(String(urlStr || '')); } catch (e) { return reject(safeErr('URL video tidak valid.')); }
+    if (!['http:', 'https:'].includes(u.protocol)) return reject(safeErr('URL video harus menggunakan http:// atau https://.'));
+    if (isUnsafeRemoteVideoHost(u.hostname)) return reject(safeErr('URL video tidak diizinkan.'));
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.get(u, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/138 Safari/537.36', 'Accept': 'video/*,*/*;q=0.8' },
+      timeout: 30000
+    }, (resp) => {
+      if ([301,302,303,307,308].includes(resp.statusCode) && resp.headers.location && redirectsLeft > 0) {
+        resp.resume();
+        const next = new URL(resp.headers.location, u.toString()).toString();
+        return resolve(downloadRemoteVideoToFile(next, filePath, maxBytes, redirectsLeft - 1));
+      }
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        resp.resume();
+        return reject(safeErr('Gagal mengambil video dari URL (HTTP ' + resp.statusCode + ').'));
+      }
+      const declared = Number(resp.headers['content-length'] || 0);
+      if (declared > maxBytes) {
+        resp.resume();
+        return reject(safeErr('Video dari URL terlalu besar (maks ' + Math.round(maxBytes / 1048576) + 'MB).'));
+      }
+      const out = fs.createWriteStream(filePath);
+      let total = 0, settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { out.destroy(); } catch (e) {}
+        hdVideoUnlink(filePath);
+        reject(err);
+      };
+      resp.on('data', (chunk) => {
+        if (settled) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          resp.destroy();
+          return fail(safeErr('Video dari URL terlalu besar (maks ' + Math.round(maxBytes / 1048576) + 'MB).'));
+        }
+        out.write(chunk);
+      });
+      resp.on('end', () => {
+        if (settled) return;
+        out.end(() => { settled = true; resolve(total); });
+      });
+      resp.on('error', fail);
+      out.on('error', fail);
+    });
+    req.setTimeout(30000, () => req.destroy(new Error('Timeout mengambil video dari URL.')));
+    req.on('error', reject);
   });
 }
 
@@ -1403,6 +1470,27 @@ function featureToJson(f) {
 // 1 order sukses = 10 request (sama dengan sistem limit: 1 poin limit = 10 request).
 const ANALYTICS_HOUR = 60 * 60 * 1000;
 
+let analyticsCpuSample = { cpu: process.cpuUsage(), time: process.hrtime.bigint() };
+function getServerRuntimeStats() {
+  const nowCpu = process.cpuUsage();
+  const nowTime = process.hrtime.bigint();
+  const elapsedUs = Number(nowTime - analyticsCpuSample.time) / 1000;
+  const cpuUs = (nowCpu.user - analyticsCpuSample.cpu.user) + (nowCpu.system - analyticsCpuSample.cpu.system);
+  const cpuPercent = elapsedUs > 0 ? Math.min(100, Math.max(0, (cpuUs / elapsedUs) * 100)) : 0;
+  analyticsCpuSample = { cpu: nowCpu, time: nowTime };
+  const mem = process.memoryUsage();
+  return {
+    cpuPercent: Number(cpuPercent.toFixed(2)),
+    rssMb: Number((mem.rss / 1048576).toFixed(1)),
+    heapUsedMb: Number((mem.heapUsed / 1048576).toFixed(1)),
+    heapTotalMb: Number((mem.heapTotal / 1048576).toFixed(1)),
+    uptimeSeconds: Math.round(process.uptime()),
+    node: process.version,
+    platform: process.platform,
+    cpus: os.cpus().length
+  };
+}
+
 async function analyticsReport(range) {
   const is7d = range === '7d';
   const hours = is7d ? 168 : 24;
@@ -1460,7 +1548,8 @@ async function analyticsReport(range) {
     range: is7d ? '7d' : '24h',
     total, previous, points, byType, topUsers, snapshot,
     activeUsers: Object.keys(perUser).length,
-    previousActiveUsers: prevUsers.size
+    previousActiveUsers: prevUsers.size,
+    server: getServerRuntimeStats()
   };
 }
 
@@ -2129,7 +2218,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Biaya</div><div class="stat-value">10 request</div></div></div>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info);">
-        <strong>Limit Request</strong> sama dengan semua fitur. Setiap HD Video sukses = -10 request, otomatis dikembalikan jika gagal. Maks 50MB, durasi 60 detik, resolusi 1080p.
+        <strong>Limit Request</strong> sama dengan semua fitur. Setiap HD Video sukses = -10 request, otomatis dikembalikan jika gagal. Upload langsung maksimal 4MB karena batas request Vercel. Untuk video lebih besar (termasuk >50MB), gunakan URL video. Durasi 60 detik, resolusi 1080p.
       </div>
       <div class="card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:#67e8f9;">Upload Video</div>
@@ -2137,7 +2226,7 @@ const htmlTemplate = `<!DOCTYPE html>
           <div id="hv-empty" style="display:flex; flex-direction:column; align-items:center; gap:6px;">
             <div style="font-size:30px;">🎬</div>
             <div style="font-weight:700; font-size:12.5px;">Tap untuk pilih video</div>
-            <div style="font-size:10.5px; color:var(--text-2);">MP4, MOV, WEBM • Maks 50MB • 60 detik</div>
+            <div style="font-size:10.5px; color:var(--text-2);">MP4, MOV, WEBM • Maks 4MB via upload • 60 detik</div>
           </div>
           <div id="hv-preview-wrap" class="hide" style="width:100%;">
             <video id="hv-preview" controls playsinline muted preload="metadata" style="max-width:100%; max-height:240px; border-radius:8px; display:block; margin:0 auto;" onclick="event.preventDefault()"></video>
@@ -2145,6 +2234,9 @@ const htmlTemplate = `<!DOCTYPE html>
           </div>
         </label>
         <input type="file" id="hv-file-input" accept="video/*" onchange="handleHvFileSelect(event)" style="display:none;">
+        <div style="display:flex; gap:8px; align-items:center;"><div style="height:1px; background:var(--line); flex:1;"></div><span style="font-size:10px; color:var(--text-2);">ATAU URL VIDEO</span><div style="height:1px; background:var(--line); flex:1;"></div></div>
+        <input type="url" id="hv-url-input" class="inp" placeholder="https://contoh.com/video.mp4" oninput="handleHvUrlInput()">
+        <div style="font-size:10px; color:var(--text-2);">Gunakan URL publik yang bisa diakses server. Mode URL untuk video besar.</div>
         <div style="display:flex; gap:8px;">
           <button id="btn-generate-hv" onclick="handleGenerateHv()" class="btn btn-hd" style="flex:1;" disabled><span id="hv-btn-text">Generate HD Video</span></button>
           <button onclick="clearHvVideo()" class="btn btn-ghost">Reset</button>
@@ -3440,7 +3532,8 @@ async function handleGenerateHd() {
 let hvFile = null;
 let hvResultUrl = '';
 let hvProgressTimer = null;
-const HV_MAX_FILE_BYTES = 50 * 1024 * 1024;
+const HV_MAX_FILE_BYTES = 4 * 1024 * 1024;
+const HV_DIRECT_LIMIT_LABEL = '4MB';
 
 function updateHvQuotaDisplay() {
   const el = document.getElementById('hv-quota-display');
@@ -3459,14 +3552,16 @@ async function loadHvAccess() {
     if (!data.success) return;
     if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
     if (data.vipOnly && !data.isVip && !isAdminUser) { btn.disabled = true; document.getElementById('hv-btn-text').innerText = '🔒 Khusus VIP'; }
-    else { document.getElementById('hv-btn-text').innerText = 'Generate HD Video'; btn.disabled = !hvFile; }
+    else { document.getElementById('hv-btn-text').innerText = 'Generate HD Video'; btn.disabled = !hvFile && !String(document.getElementById('hv-url-input') && document.getElementById('hv-url-input').value || '').trim(); }
   } catch (e) {}
 }
 
 function processHvFile(file) {
   if (!file) return;
   if (String(file.type).indexOf('video/') !== 0) return showToast('File harus berupa video', 'error');
-  if (file.size > HV_MAX_FILE_BYTES) return showToast('Ukuran video maksimal 50MB', 'error');
+  if (file.size > HV_MAX_FILE_BYTES) return showToast('Upload langsung maksimal 4MB di Vercel. Untuk video lebih besar gunakan URL.', 'error');
+  const urlInput = document.getElementById('hv-url-input');
+  if (urlInput) urlInput.value = '';
   hvFile = file;
   const prev = document.getElementById('hv-preview');
   if (prev.src) { try { URL.revokeObjectURL(prev.src); } catch (e) {} }
@@ -3478,6 +3573,20 @@ function processHvFile(file) {
   document.getElementById('btn-generate-hv').disabled = false;
 }
 
+function handleHvUrlInput() {
+  const input = document.getElementById('hv-url-input');
+  const url = String(input && input.value || '').trim();
+  if (url) {
+    hvFile = null;
+    document.getElementById('hv-preview-wrap').classList.add('hide');
+    document.getElementById('hv-empty').classList.remove('hide');
+    document.getElementById('hv-file-info').innerText = 'URL video: ' + url;
+    document.getElementById('btn-generate-hv').disabled = false;
+  } else {
+    document.getElementById('btn-generate-hv').disabled = !hvFile;
+  }
+}
+
 function handleHvFileSelect(e) {
   processHvFile(e.target.files && e.target.files[0]);
   e.target.value = '';
@@ -3485,6 +3594,8 @@ function handleHvFileSelect(e) {
 
 function clearHvVideo() {
   hvFile = null; hvResultUrl = '';
+  const urlInput = document.getElementById('hv-url-input');
+  if (urlInput) urlInput.value = '';
   const prev = document.getElementById('hv-preview');
   if (prev) { try { if (prev.src) URL.revokeObjectURL(prev.src); } catch (e) {} prev.removeAttribute('src'); prev.load(); }
   const rv = document.getElementById('hv-result-video');
@@ -3508,7 +3619,8 @@ function downloadHvResult() {
 async function handleGenerateHv() {
   if (!loggedInUsername) return showToast('Harus login!', 'error');
   if (!guardServerOnline('HD Video')) return;
-  if (!hvFile) return showToast('Pilih video dulu!', 'error');
+  const hvUrl = String(document.getElementById('hv-url-input') && document.getElementById('hv-url-input').value || '').trim();
+  if (!hvFile && !hvUrl) return showToast('Pilih video atau masukkan URL video!', 'error');
   const btn = document.getElementById('btn-generate-hv');
   const btnText = document.getElementById('hv-btn-text');
   const loadingEl = document.getElementById('hv-loading');
@@ -3521,8 +3633,16 @@ async function handleGenerateHv() {
   if (hvProgressTimer) clearInterval(hvProgressTimer);
   hvProgressTimer = setInterval(function() { pct = Math.min(92, pct + 1.5); fill.style.width = pct + '%'; }, 1500);
   try {
-    const res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: hvFile });
-    const data = await res.json();
+    let res;
+    if (hvUrl) {
+      statusText.innerText = 'Mengambil video dari URL...';
+      res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: JSON.stringify({ url: hvUrl }) });
+    } else {
+      res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: hvFile });
+    }
+    const raw = await res.text();
+    let data;
+    try { data = JSON.parse(raw); } catch (e) { throw new Error(raw.slice(0, 300) || 'Server mengembalikan respons yang tidak valid.'); }
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
     if (!data.success) {
       if (data.quotaInfo) { userQuotaData.usedQuota = (data.quotaInfo.usedQuota || 0) * 10; userQuotaData.totalQuota = (data.quotaInfo.totalQuota || 0) * 10; updateHvQuotaDisplay(); }
@@ -3545,7 +3665,7 @@ async function handleGenerateHv() {
     loadVerifiedEmails(true);
   } finally {
     if (hvProgressTimer) { clearInterval(hvProgressTimer); hvProgressTimer = null; }
-    btn.disabled = !hvFile; btnText.innerText = 'Generate HD Video';
+    btn.disabled = !hvFile && !String(document.getElementById('hv-url-input') && document.getElementById('hv-url-input').value || '').trim(); btnText.innerText = 'Generate HD Video';
   }
 }
 
@@ -3596,6 +3716,11 @@ async function loadAdminAnalytics() {
     var html = metrics.map(function(m) {
       return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + m.fmt(data.total[m.key]) + '</span>' + analyticsTrend(data.total[m.key], data.previous[m.key]) + analyticsChart(data.points.map(function(p) { return p[m.key]; })) + '</div>';
     }).join('');
+    var srv = data.server || {};
+    html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1); margin-bottom:6px;">CPU Server / Proses</div>' +
+      '<span class="an-value">' + analyticsNumber(srv.cpuPercent || 0) + '%</span>' +
+      '<div style="font-size:10.5px; color:var(--text-2); margin-top:3px;">RAM RSS: ' + analyticsNumber(srv.rssMb || 0) + ' MB • Heap: ' + analyticsNumber(srv.heapUsedMb || 0) + '/' + analyticsNumber(srv.heapTotalMb || 0) + ' MB</div>' +
+      '<div style="font-size:10.5px; color:var(--text-2); margin-top:3px;">CPU core: ' + analyticsNumber(srv.cpus || 0) + ' • Uptime: ' + analyticsNumber(Math.floor((srv.uptimeSeconds || 0) / 60)) + ' menit • Node ' + escapeHtml(srv.node || '-') + '</div></div>';
     html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">User aktif</div><span class="an-value">' + analyticsNumber(data.activeUsers) + '</span>' + analyticsTrend(data.activeUsers, data.previousActiveUsers) + '</div>';
     var types = Object.entries(data.byType || {}).sort(function(a, b) { return b[1] - a[1]; });
     var typeMax = types.length ? types[0][1] : 1;
@@ -5309,15 +5434,27 @@ const server = http.createServer(async (req, res) => {
       const hvUsed0 = hvUserObj.activatedEmails ? hvUserObj.activatedEmails.length : 0;
       const hvTotal0 = Number(hvUserObj.baseQuota || BASE_QUOTA) + Number(hvUserObj.bonusQuota || 0);
       if (!hvUserObj.isAdmin && hvUsed0 >= hvTotal0) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
-      if (Number(req.headers['content-length'] || 0) > HV_MAX_BYTES) return jsonResponse(res, 413, { success: false, message: 'Ukuran video terlalu besar (maks 50MB).' });
+      const isUrlMode = String(req.headers['content-type'] || '').toLowerCase().includes('application/json');
+      let hvUrl = '';
+      if (isUrlMode) {
+        let hvBody = {};
+        try { hvBody = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) { return jsonResponse(res, 400, { success: false, message: 'Body URL video tidak valid.' }); }
+        hvUrl = String(hvBody.url || '').trim();
+        if (!hvUrl) return jsonResponse(res, 400, { success: false, message: 'URL video diperlukan.' });
+      } else if (Number(req.headers['content-length'] || 0) > HV_MAX_DIRECT_BYTES) {
+        return jsonResponse(res, 413, { success: false, message: 'Upload langsung maksimal 4MB di Vercel. Untuk video lebih besar gunakan URL video.' });
+      }
       if (hdVideoBusy >= HV_MAX_CONCURRENT) return jsonResponse(res, 429, { success: false, message: 'Server sedang memproses video lain. Coba lagi sebentar.' });
       hdVideoBusy++;
       const hvJob = 'hv_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
       const hvIn = path.join(HV_DIR, hvJob + '_in.bin');
       const hvOut = path.join(HV_DIR, hvJob + '_out.mp4');
       try {
-        try { await saveRequestToFile(req, hvIn, HV_MAX_BYTES); }
-        catch (e) { return jsonResponse(res, 400, { success: false, message: publicErr(e, 'Gagal menerima video') }); }
+        try {
+          if (isUrlMode) await downloadRemoteVideoToFile(hvUrl, hvIn, HV_MAX_URL_BYTES);
+          else await saveRequestToFile(req, hvIn, HV_MAX_DIRECT_BYTES);
+        }
+        catch (e) { return jsonResponse(res, 400, { success: false, message: publicErr(e, isUrlMode ? 'Gagal mengambil video dari URL' : 'Gagal menerima video') }); }
         let hvMeta;
         try { hvMeta = await hdVideoProbe(hvIn); }
         catch (e) { return jsonResponse(res, 500, { success: false, message: publicErr(e, 'Gagal membaca video') }); }
