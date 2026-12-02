@@ -5,6 +5,9 @@ const path = require('path');
 const os = require('os');
 const tls = require('tls');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileAsync = promisify(execFile);
 const Go = require('@xof/fetch');
 const { initializeApp } = require('firebase/app');
 const { getDatabase, ref, get, set, child, remove, update, increment } = require('firebase/database');
@@ -75,6 +78,7 @@ const NGL_API_KEY = String(process.env.NGL_API_KEY || 'izzxd-i3fvfjr');
 const FEATURE_ACCESS_DEFAULTS = {
   generator: { enabled: true, vipOnly: false },
   hdfoto: { enabled: true, vipOnly: false },
+  hdvideo: { enabled: true, vipOnly: false },
   capcutPro: { enabled: true, vipOnly: false },
   nglSpam: { enabled: true, vipOnly: false },
   orders: { enabled: true, vipOnly: false },
@@ -86,7 +90,7 @@ const FEATURE_ACCESS_DEFAULTS = {
   contact: { enabled: true, vipOnly: false }
 };
 // Hanya 4 fitur ini yang bisa dikontrol admin: AM, HD Foto, CapCut, NGL.
-const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'capcutPro', 'nglSpam'];
+const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'nglSpam'];
 function resolveFeatureId(id) {
   const s = String(id || '').toLowerCase();
   return ADMIN_CONTROLLABLE_FEATURES.find(f => f.toLowerCase() === s) || null;
@@ -212,7 +216,6 @@ async function consumeFeatureQuota(username, featureId) {
     if (userObj.activatedEmails.length >= totalQuota) userObj.requestExhaustedAt = Date.now();
     if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = Date.now(); userObj.bonusGrantedAt = userObj.bonusGrantedAt || Date.now(); }
     await saveUserToDb(cleanUser, userObj);
-    analyticsQuota(cleanUser, 10);
   }
   return { userObj, quotaEntry, isVipActive, usedQuota: userObj.activatedEmails ? userObj.activatedEmails.length : usedQuota, totalQuota };
 }
@@ -1083,6 +1086,94 @@ async function upscaleImage(input, meta) {
   }
 }
 
+// ====== HD VIDEO (FFMPEG) ======
+// Memakai limit request yang sama dengan fitur lain (1 proses sukses = 1 poin limit = 10 request).
+// ffmpeg diambil dari paket @ffmpeg-installer/ffmpeg; jika tidak ada, dipakai ffmpeg sistem (atau env FFMPEG_PATH).
+let HV_FFMPEG = process.env.FFMPEG_PATH || null;
+if (!HV_FFMPEG) { try { HV_FFMPEG = require('@ffmpeg-installer/ffmpeg').path; } catch (e) { HV_FFMPEG = 'ffmpeg'; } }
+const HV_MAX_BYTES = 50 * 1024 * 1024;
+const HV_MAX_SECONDS = 60;
+const HV_MAX_PIXELS = 1920 * 1080;
+const HV_TIMEOUT_MS = 8 * 60 * 1000;
+const HV_RESULT_TTL_MS = 15 * 60 * 1000;
+const HV_MAX_CONCURRENT = 1;
+const HV_DIR = path.join(os.tmpdir(), 'am-hdvideo');
+if (!fs.existsSync(HV_DIR)) fs.mkdirSync(HV_DIR, { recursive: true });
+const hdVideoResults = new Map();
+let hdVideoBusy = 0;
+const HV_FILTER_CHAINS = [
+  'scale=iw*2:ih*2:flags=lanczos,hqdn3d=1:0.8:6:6,unsharp=5:5:0.8:5:5:0.4,eq=contrast=1.06:saturation=1.10:brightness=0.02',
+  'scale=iw*2:ih*2:flags=lanczos,unsharp=5:5:0.8:5:5:0.4',
+  'scale=iw*2:ih*2:flags=bicubic'
+];
+function hdVideoUnlink(p) { try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} }
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of hdVideoResults) if (v.exp < now) { hdVideoUnlink(v.path); hdVideoResults.delete(k); }
+  try {
+    for (const f of fs.readdirSync(HV_DIR)) {
+      const fp = path.join(HV_DIR, f);
+      try { if (now - fs.statSync(fp).mtimeMs > 30 * 60 * 1000) fs.unlinkSync(fp); } catch (e) {}
+    }
+  } catch (e) {}
+}, 60 * 1000).unref();
+
+function saveRequestToFile(req, filePath, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(filePath);
+    let size = 0, failed = false;
+    const fail = (err) => { if (failed) return; failed = true; out.destroy(); reject(err); };
+    req.on('data', (c) => {
+      if (failed) return;
+      size += c.length;
+      if (size > maxBytes) return fail(safeErr('Ukuran video terlalu besar (maks ' + Math.round(maxBytes / 1048576) + 'MB).'));
+      out.write(c);
+    });
+    req.on('end', () => { if (!failed) out.end(() => resolve(size)); });
+    req.on('error', (e) => fail(e));
+    out.on('error', (e) => fail(e));
+  });
+}
+
+async function hdVideoProbe(filePath) {
+  let stderr = '';
+  try {
+    await execFileAsync(HV_FFMPEG, ['-hide_banner', '-i', filePath], { timeout: 20000 });
+  } catch (error) {
+    if (error && error.code === 'ENOENT') { console.error('[HD VIDEO] ffmpeg tidak ditemukan:', HV_FFMPEG); throw safeErr('Layanan HD Video belum siap di server.'); }
+    stderr = String((error && error.stderr) || '');
+  }
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const resMatch = stderr.match(/Video:.*?(\d{2,5})x(\d{2,5})/);
+  return {
+    width: resMatch ? Number(resMatch[1]) : null,
+    height: resMatch ? Number(resMatch[2]) : null,
+    duration: durMatch ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : 0,
+    audio: /Stream.*Audio:/i.test(stderr)
+  };
+}
+
+async function hdVideoEnhance(inputPath, outPath, hasAudio) {
+  let lastErr = null;
+  for (const filter of HV_FILTER_CHAINS) {
+    try {
+      await execFileAsync(HV_FFMPEG, [
+        '-y', '-hide_banner', '-nostdin', '-loglevel', 'warning',
+        '-i', inputPath, '-vf', filter,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
+        '-movflags', '+faststart', outPath
+      ], { timeout: HV_TIMEOUT_MS });
+      if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1024) throw new Error('Output video kosong/tidak valid.');
+      return;
+    } catch (error) {
+      lastErr = error;
+      hdVideoUnlink(outPath);
+    }
+  }
+  throw lastErr || new Error('Semua filter enhance gagal.');
+}
+
 // ====== GENERATE ORDER ID ======
 function generateOrderId(prefix = 'ORD') {
   const now = new Date();
@@ -1101,7 +1192,6 @@ async function refillQuotaIfNeeded(username, quotaEntry) {
       const idx = userObj.activatedEmails.indexOf(quotaEntry);
       if (idx > -1) {
         userObj.activatedEmails.splice(idx, 1);
-        analyticsQuota(username, -10);
         if (userObj.activatedEmails.length < ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = 0;
         await saveUserToDb(username, userObj);
         console.log(`[QUOTA REFILL] User ${username} - "${quotaEntry}" dikembalikan`);
@@ -1254,6 +1344,8 @@ const FEATURE_ROUTES = [
     api: ['/api/verif', '/api/magiclink', '/api/status', '/api/video', '/api/redeem', '/api/redeems/active', '/api/redeems/claimed'] },
   { id: 'hdfoto', name: 'HD Foto', path: '/hd-foto', aliases: ['/hdfoto', '/hd'],
     api: ['/api/hd/check-quota', '/api/hd/upscale'] },
+  { id: 'hdvideo', name: 'HD Video', path: '/hd-video', aliases: ['/hdvideo', '/hdvid'],
+    api: ['/api/hd-video', '/api/hd-video/result/:token'] },
   { id: 'capcutpro', name: 'CapCut Pro', path: '/capcut-pro', aliases: ['/capcut', '/capcutpro'],
     api: ['/api/capcut-pro'] },
   { id: 'nglSpam', name: 'NGL Spam', path: '/ngl-spam', aliases: ['/ngl', '/nglspam'],
@@ -1299,149 +1391,69 @@ function featureToJson(f) {
 // ==========================================
 // ANALITIK SERVER (khusus admin)
 // ==========================================
-// Dikumpulkan di memori lalu disimpan ke Firebase tiap 60 detik (tidak menulis per request).
+// Semua angka dibaca langsung dari database (orders, users, transactions), bukan hitungan memori.
+// 1 order sukses = 10 request (sama dengan sistem limit: 1 poin limit = 10 request).
 const ANALYTICS_HOUR = 60 * 60 * 1000;
-const ANALYTICS_KEEP_MS = 15 * 24 * ANALYTICS_HOUR;
-// Disimpan di jalur baru (v2) supaya tidak tercampur dengan data lama yang artinya berbeda.
-const ANALYTICS_DB_PATH = 'analytics/v2/hourly';
-// Hanya request API yang dikirim user yang dihitung (heartbeat online & polling analitik sendiri diabaikan).
-//   r  = request API dari user            ra = request lewat API key
-//   q  = limit request terpakai (bersih, sudah dikurangi refund)
-//   b  = data keluar: header + isi respons yang benar-benar dikirim server ke user
-//   bi = data masuk : header + isi request yang dikirim user ke server
-//   v  = kunjungan halaman                h  = halaman dilayani dari cache (304)
-//   e  = respons error 5xx pada request API
-const ANALYTICS_FIELDS = ['r', 'q', 'b', 'bi', 'v', 'h', 'e'];
-const ANALYTICS_USER_FIELDS = ['r', 'q', 'b', 'bi'];
-const ANALYTICS_IGNORED_PATHS = ['/api/admin/analytics', '/api/online/heartbeat', '/api/online/count', '/api/online/offline'];
-let analyticsPending = {};
-
-function analyticsUserKey(name) {
-  return String(name || '').toLowerCase().trim().replace(/[.#$\[\]\/\s]/g, '_').slice(0, 40);
-}
-function analyticsEmpty() {
-  const t = { u: {} };
-  ANALYTICS_FIELDS.forEach(k => { t[k] = 0; });
-  return t;
-}
-function analyticsAdd(target, key, d) {
-  const t = target[key] || (target[key] = analyticsEmpty());
-  ANALYTICS_FIELDS.forEach(k => { t[k] += Number(d[k]) || 0; });
-  for (const [name, ud] of Object.entries(d.u || {})) {
-    const tu = t.u[name] || (t.u[name] = { r: 0, q: 0, b: 0, bi: 0 });
-    ANALYTICS_USER_FIELDS.forEach(k => { tu[k] += Number(ud[k]) || 0; });
-  }
-}
-function analyticsChunkBytes(chunk, enc) {
-  if (!chunk || typeof chunk === 'function') return 0;
-  if (typeof chunk === 'string') return Buffer.byteLength(chunk, typeof enc === 'string' ? enc : 'utf8');
-  return chunk.length || 0;
-}
-
-// Catat limit request yang dipotong (+) atau dikembalikan (-) untuk satu user.
-function analyticsQuota(username, requests) {
-  const name = analyticsUserKey(username);
-  analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, {
-    q: requests,
-    u: name ? { [name]: { q: requests } } : {}
-  });
-}
-
-function analyticsTrack(req, res) {
-  const pathname = String(req.url || '/').split('?')[0];
-  const isApi = pathname.indexOf('/api/') === 0 && ANALYTICS_IGNORED_PATHS.indexOf(pathname) === -1;
-  let bodyOut = 0;
-  // Hitung byte respons satu per satu saat ditulis (akurat per request, tidak tercampur request lain di socket yang sama)
-  const origWrite = res.write, origEnd = res.end;
-  res.write = function (chunk, enc) { bodyOut += analyticsChunkBytes(chunk, enc); return origWrite.apply(this, arguments); };
-  res.end = function (chunk, enc) { if (!res.writableEnded) bodyOut += analyticsChunkBytes(chunk, enc); return origEnd.apply(this, arguments); };
-
-  res.on('close', () => {
-    const code = res.statusCode;
-    const isPage = req.method === 'GET' && (pathname === '/' || !!findFeatureByPath(pathname)) && (code === 200 || code === 304);
-    const d = { v: isPage ? 1 : 0, h: isPage && code === 304 ? 1 : 0 };
-    if (isApi) {
-      let name = res.analyticsUser || req.analyticsUser || '';
-      if (!name) { try { name = new URL(req.url, 'http://x').searchParams.get('username') || ''; } catch (e) {} }
-      name = analyticsUserKey(name);
-      const headerOut = res._header ? Buffer.byteLength(res._header) : 0;
-      const headerIn = (req.rawHeaders || []).reduce((n, s) => n + Buffer.byteLength(String(s)) + 2, 0) + String(req.method || '').length + String(req.url || '').length + 12;
-      const bodyIn = Math.max(Number(req.headers['content-length']) || 0, req.analyticsBodyBytes || 0);
-      const out = headerOut + bodyOut;
-      const inn = headerIn + bodyIn;
-      d.r = 1;
-      d.b = out;
-      d.bi = inn;
-      d.e = code >= 500 ? 1 : 0;
-      if (name) d.u = { [name]: { r: 1, b: out, bi: inn } };
-    }
-    if (!d.r && !d.v) return;
-    analyticsAdd(analyticsPending, Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR, d);
-  });
-}
-
-async function analyticsFlush() {
-  const batch = analyticsPending;
-  analyticsPending = {};
-  for (const [key, d] of Object.entries(batch)) {
-    const updates = {};
-    ANALYTICS_FIELDS.forEach(k => { if (d[k]) updates[k] = increment(d[k]); });
-    for (const [name, ud] of Object.entries(d.u)) {
-      ANALYTICS_USER_FIELDS.forEach(k => { if (ud[k]) updates['u/' + name + '/' + k] = increment(ud[k]); });
-    }
-    if (!Object.keys(updates).length) continue;
-    try {
-      await update(ref(db, ANALYTICS_DB_PATH + '/' + key), updates);
-    } catch (err) {
-      analyticsAdd(analyticsPending, key, d);
-      console.error('[ANALYTICS]', err.message);
-    }
-  }
-}
-setInterval(analyticsFlush, 60 * 1000).unref();
 
 async function analyticsReport(range) {
-  const hours = range === '7d' ? 168 : 24;
-  const step = range === '7d' ? 6 : 1;
-  const snap = await get(child(ref(db), ANALYTICS_DB_PATH));
-  const stored = snap.exists() ? snap.val() : {};
-  const data = {};
-  const now = Date.now();
-  for (const [key, d] of Object.entries(stored)) {
-    if (now - Number(key) > ANALYTICS_KEEP_MS) remove(ref(db, ANALYTICS_DB_PATH + '/' + key)).catch(() => {});
-    else analyticsAdd(data, key, d);
-  }
-  for (const [key, d] of Object.entries(analyticsPending)) analyticsAdd(data, key, d);
+  const is7d = range === '7d';
+  const hours = is7d ? 168 : 24;
+  const step = is7d ? 6 : 1;
+  const endCur = Math.floor(Date.now() / ANALYTICS_HOUR) * ANALYTICS_HOUR + ANALYTICS_HOUR;
+  const startCur = endCur - hours * ANALYTICS_HOUR;
+  const startPrev = startCur - hours * ANALYTICS_HOUR;
+  const [orders, users, transactions] = await Promise.all([getOrdersFromDb(), getAllUsersFromDb(), getTransactionsFromDb()]);
 
-  const current = Math.floor(now / ANALYTICS_HOUR) * ANALYTICS_HOUR;
-  const collect = (offset, withUsers) => {
-    const total = {};
-    ANALYTICS_FIELDS.forEach(k => { total[k] = 0; });
-    const users = {};
-    const points = [];
-    for (let i = hours - 1; i >= 0; i--) {
-      const idx = hours - 1 - i;
-      const ts = current - (i + offset) * ANALYTICS_HOUR;
-      if (idx % step === 0) { const p = { t: ts }; ANALYTICS_FIELDS.forEach(k => { p[k] = 0; }); points.push(p); }
-      const d = data[ts];
-      if (!d) continue;
-      ANALYTICS_FIELDS.forEach(k => { total[k] += d[k]; points[points.length - 1][k] += d[k]; });
-      if (withUsers) {
-        for (const [name, ud] of Object.entries(d.u)) {
-          const tu = users[name] || (users[name] = { r: 0, q: 0, b: 0, bi: 0 });
-          ANALYTICS_USER_FIELDS.forEach(k => { tu[k] += ud[k]; });
-        }
-      }
+  const blank = () => ({ o: 0, req: 0, rev: 0 });
+  const total = blank(), previous = blank();
+  const points = [];
+  for (let i = 0; i < hours / step; i++) points.push(Object.assign({ t: startCur + i * step * ANALYTICS_HOUR }, blank()));
+  const bucket = (ts) => points[Math.min(points.length - 1, Math.floor((ts - startCur) / (step * ANALYTICS_HOUR)))];
+  const byType = {}, perUser = {}, prevUsers = new Set();
+
+  for (const o of Object.values(orders || {})) {
+    if (!o) continue;
+    const ts = Number(o.timestamp) || 0;
+    if (ts >= startCur && ts < endCur) {
+      total.o++; total.req += 10;
+      const bk = bucket(ts); bk.o++; bk.req += 10;
+      const type = String(o.type || 'lainnya');
+      byType[type] = (byType[type] || 0) + 10;
+      const name = String(o.username || '-');
+      perUser[name] = (perUser[name] || 0) + 10;
+    } else if (ts >= startPrev && ts < startCur) {
+      previous.o++; previous.req += 10;
+      prevUsers.add(String(o.username || ''));
     }
-    // limit terpakai bersih tidak pernah negatif (refund bisa jatuh di jam berbeda)
-    total.q = Math.max(0, total.q);
-    points.forEach(p => { p.q = Math.max(0, p.q); });
-    return { total, points, users };
-  };
-  const nowPeriod = collect(0, true);
-  const prevPeriod = collect(hours, false);
+  }
 
-  return { range: range === '7d' ? '7d' : '24h', total: nowPeriod.total, previous: prevPeriod.total, points: nowPeriod.points, activeUsers: Object.keys(nowPeriod.users).length };
+  for (const t of Object.values(transactions || {})) {
+    if (!t || t.status !== 'success') continue;
+    const ts = Number(t.paidAt || t.updatedAt || t.createdAt) || 0;
+    const price = Number(t.vipPrice) || 0;
+    if (ts >= startCur && ts < endCur) { total.rev += price; bucket(ts).rev += price; }
+    else if (ts >= startPrev && ts < startCur) previous.rev += price;
+  }
+
+  const snapshot = { users: 0, vip: 0, exhausted: 0, limit: 0, used: 0, remaining: 0 };
+  for (const u of Object.values(users || {})) {
+    if (!u || u.isAdmin) continue;
+    const st = userRequestStats(u);
+    snapshot.users++;
+    snapshot.limit += st.totalRequests;
+    snapshot.used += st.usedRequests;
+    snapshot.remaining += st.remainingRequests;
+    if (st.remainingRequests <= 0) snapshot.exhausted++;
+    if (u.isVipAccount && st.remainingRequests > 0) snapshot.vip++;
+  }
+
+  const topUsers = Object.entries(perUser).sort((x, y) => y[1] - x[1]).slice(0, 5).map(([username, requests]) => ({ username, requests }));
+  return {
+    range: is7d ? '7d' : '24h',
+    total, previous, points, byType, topUsers, snapshot,
+    activeUsers: Object.keys(perUser).length,
+    previousActiveUsers: prevUsers.size
+  };
 }
 
 // Halaman HTML dengan ETag: browser yang masih menyimpan versi sama cukup menerima 304
@@ -1862,6 +1874,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <div class="nav-section-label">Fitur</div>
     <button onclick="switchView('generator')" data-nav="generator" class="nav-link active"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Alight Motion</button>
     <button onclick="switchView('hdfoto')" data-nav="hdfoto" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>HD Foto<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
+    <button onclick="switchView('hdvideo')" data-nav="hdvideo" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 8 17 12 22 16 22 8"/></svg>HD Video<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('capcutpro')" data-nav="capcutpro" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5l4 14M12 5l4 14"/></svg>CapCut Pro<span id="capcut-nav-badge" class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">PRO</span></button>
     <button onclick="switchView('nglSpam')" data-nav="nglSpam" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 8h8M8 11h5"/></svg>NGL Spam<span class="badge badge-info" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
@@ -2091,6 +2104,59 @@ const htmlTemplate = `<!DOCTYPE html>
         <div style="display:flex; gap:8px;">
           <button onclick="downloadHdResult()" class="btn btn-hd" style="flex:1;">Download HD</button>
           <button onclick="clearHdPhoto()" class="btn btn-ghost">Foto Baru</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="section-hdvideo" class="hide" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="card" style="padding:11px 13px; display:flex; align-items:center; justify-content:space-between; border-color:rgba(34,211,238,0.3);">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <div style="width:34px; height:34px; border-radius:9px; background:linear-gradient(135deg,#06b6d4,#3b82f6); display:flex; align-items:center; justify-content:center; font-weight:900; color:white; font-size:12px;">HD</div>
+          <div><div style="font-weight:700; font-size:13px;">HD Video Enhancer</div><div style="font-size:10.5px; color:#67e8f9;">Perbesar 2x &amp; perjelas video</div></div>
+        </div>
+        <span id="hv-access-badge" class="badge badge-ok"><span class="online-dot"></span>Ready</span>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Limit Request</div><div id="hv-quota-display" class="stat-value">0</div></div></div>
+        <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Biaya</div><div class="stat-value">10 request</div></div></div>
+      </div>
+      <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info);">
+        <strong>Limit Request</strong> sama dengan semua fitur. Setiap HD Video sukses = -10 request, otomatis dikembalikan jika gagal. Maks 50MB, durasi 60 detik, resolusi 1080p.
+      </div>
+      <div class="card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:12px;">
+        <div class="section-head" style="color:#67e8f9;">Upload Video</div>
+        <label id="hv-dropzone" for="hv-file-input" style="display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; padding:16px 12px; border:2px dashed rgba(34,211,238,0.4); border-radius:12px; background:var(--bg-0); cursor:pointer; text-align:center;">
+          <div id="hv-empty" style="display:flex; flex-direction:column; align-items:center; gap:6px;">
+            <div style="font-size:30px;">🎬</div>
+            <div style="font-weight:700; font-size:12.5px;">Tap untuk pilih video</div>
+            <div style="font-size:10.5px; color:var(--text-2);">MP4, MOV, WEBM • Maks 50MB • 60 detik</div>
+          </div>
+          <div id="hv-preview-wrap" class="hide" style="width:100%;">
+            <video id="hv-preview" controls playsinline muted preload="metadata" style="max-width:100%; max-height:240px; border-radius:8px; display:block; margin:0 auto;" onclick="event.preventDefault()"></video>
+            <div id="hv-file-info" class="mono" style="font-size:10.5px; color:var(--text-1); margin-top:8px; word-break:break-all;"></div>
+          </div>
+        </label>
+        <input type="file" id="hv-file-input" accept="video/*" onchange="handleHvFileSelect(event)" style="display:none;">
+        <div style="display:flex; gap:8px;">
+          <button id="btn-generate-hv" onclick="handleGenerateHv()" class="btn btn-hd" style="flex:1;" disabled><span id="hv-btn-text">Generate HD Video</span></button>
+          <button onclick="clearHvVideo()" class="btn btn-ghost">Reset</button>
+        </div>
+      </div>
+      <div id="hv-loading" class="hide card" style="border-color:rgba(34,211,238,0.3);">
+        <div style="font-weight:700; font-size:12px;" id="hv-status-text">Memproses...</div>
+        <div class="prog" style="margin-top:8px;"><div id="hv-progress-fill" class="prog-fill" style="background:#06b6d4;"></div></div>
+        <p class="mono" style="font-size:10px; color:var(--text-2); margin-top:8px; text-align:center;">Proses video bisa memakan beberapa menit. Jangan tutup halaman.</p>
+      </div>
+      <div id="hv-result-container" class="hide card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div class="section-head" style="margin:0; color:#67e8f9;">Hasil HD Video</div>
+          <span id="hv-dims-info" class="mono" style="font-size:9.5px; color:var(--text-2);"></span>
+        </div>
+        <video id="hv-result-video" controls playsinline preload="metadata" style="width:100%; border-radius:10px; background:black;"></video>
+        <div style="font-size:10px; color:var(--text-2); text-align:center;" id="hv-result-note"></div>
+        <div style="display:flex; gap:8px;">
+          <button onclick="downloadHvResult()" class="btn btn-hd" style="flex:1;">Download HD</button>
+          <button onclick="clearHvVideo()" class="btn btn-ghost">Video Baru</button>
         </div>
       </div>
     </div>
@@ -2882,10 +2948,11 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-orders','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
+  else if (viewName === 'hdvideo') { document.getElementById('section-hdvideo').classList.remove('hide'); updateHvQuotaDisplay(); loadHvAccess(); }
   else if (viewName === 'capcutpro') { document.getElementById('section-capcutpro').classList.remove('hide'); loadCapcutAccess(); }
   else if (viewName === 'nglSpam') { document.getElementById('section-nglSpam').classList.remove('hide'); loadNglAccess(); }
   else if (viewName === 'vipshop') {
@@ -2990,9 +3057,9 @@ async function handleNglSpam() {
 
 // ====== VISIBILITAS FITUR OTOMATIS ======
 // Fitur yang dinonaktifkan admin langsung hilang (menu + halaman) tanpa pesan "fitur dinonaktifkan".
-const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', capcutpro:'capcutPro', nglSpam:'nglSpam' };
-const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'capcutpro', 'nglSpam'];
-const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', capcutpro:'section-capcutpro', nglSpam:'section-nglSpam' };
+const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', hdvideo:'hdvideo', capcutpro:'capcutPro', nglSpam:'nglSpam' };
+const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'nglSpam'];
+const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', hdvideo:'section-hdvideo', capcutpro:'section-capcutpro', nglSpam:'section-nglSpam' };
 let featureAccessMap = null;
 let featureVisibilityTimer = null;
 
@@ -3045,8 +3112,8 @@ async function loadAdminFeatureAccess() {
     const res = await fetch('/api/admin/feature-access?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal');
-    const featureOrder = ['generator','hdfoto','capcutPro','nglSpam'];
-    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', capcutPro:'CapCut Pro', nglSpam:'NGL Spam' };
+    const featureOrder = ['generator','hdfoto','hdvideo','capcutPro','nglSpam'];
+    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', nglSpam:'NGL Spam' };
     box.innerHTML = featureOrder.map(id => {
       const f = data.features[id] || {enabled:true,vipOnly:false};
       return '<div style="padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;"><div><b>' + escapeHtml(names[id] || id) + '</b><div style="font-size:9.5px;color:var(--text-2);">Atur akses fitur user</div></div><span class="badge ' + (f.enabled ? 'badge-ok' : 'badge-err') + '">' + (f.enabled ? 'AKTIF' : 'MATI') + (f.vipOnly ? ' • VIP' : '') + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px;"><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,false)">Semua User</button><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,true)">VIP Saja</button><button class="btn btn-ghost btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',false,' + (!!f.vipOnly) + ')">Nonaktifkan</button></div></div>';
@@ -3152,9 +3219,9 @@ function renderMyOrders() {
   document.getElementById('my-orders-am').innerText = Number(amCount).toLocaleString('id-ID');
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">' + (search ? 'Tidak cocok' : 'Belum ada') + '</p>'; return; }
   container.innerHTML = filtered.map(o => {
-    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'apk' ? '📦' : '📱';
-    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'apk' ? 'APK Build' : 'Unknown';
-    const typeBadge = o.type === 'am' ? 'badge-accent' : o.type === 'hd' ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
+    const typeIcon = o.type === 'am' ? '🎨' : o.type === 'hd' ? '🖼️' : o.type === 'hdvideo' ? '🎬' : o.type === 'capcut' ? '✂️' : o.type === 'ngl' ? '💬' : o.type === 'apk' ? '📦' : '📱';
+    const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'hdvideo' ? 'HD Video' : o.type === 'capcut' ? 'CapCut Pro' : o.type === 'ngl' ? 'NGL Spam' : o.type === 'apk' ? 'APK Build' : 'Unknown';
+    const typeBadge = o.type === 'am' ? 'badge-accent' : (o.type === 'hd' || o.type === 'hdvideo') ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     return '<div class="hist-item">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
@@ -3361,9 +3428,123 @@ async function handleGenerateHd() {
   }
 }
 
-// ====== ANALITIK ADMIN ======
+// ====== HD VIDEO ======
+let hvFile = null;
+let hvResultUrl = '';
+let hvProgressTimer = null;
+const HV_MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+function updateHvQuotaDisplay() {
+  const el = document.getElementById('hv-quota-display');
+  if (!el) return;
+  const remain = isAdminUser ? 0 : Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota);
+  el.innerText = isAdminUser ? '∞' : remain.toLocaleString('id-ID');
+  el.style.color = (isAdminUser || remain > 0) ? 'white' : 'var(--err)';
+}
+
+async function loadHvAccess() {
+  const btn = document.getElementById('btn-generate-hv');
+  if (!btn || !loggedInUsername) return;
+  try {
+    const res = await fetch('/api/feature-access?feature=hdvideo&username=' + encodeURIComponent(loggedInUsername));
+    const data = await res.json();
+    if (!data.success) return;
+    if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
+    if (data.vipOnly && !data.isVip && !isAdminUser) { btn.disabled = true; document.getElementById('hv-btn-text').innerText = '🔒 Khusus VIP'; }
+    else { document.getElementById('hv-btn-text').innerText = 'Generate HD Video'; btn.disabled = !hvFile; }
+  } catch (e) {}
+}
+
+function processHvFile(file) {
+  if (!file) return;
+  if (String(file.type).indexOf('video/') !== 0) return showToast('File harus berupa video', 'error');
+  if (file.size > HV_MAX_FILE_BYTES) return showToast('Ukuran video maksimal 50MB', 'error');
+  hvFile = file;
+  const prev = document.getElementById('hv-preview');
+  if (prev.src) { try { URL.revokeObjectURL(prev.src); } catch (e) {} }
+  prev.src = URL.createObjectURL(file);
+  document.getElementById('hv-preview-wrap').classList.remove('hide');
+  document.getElementById('hv-empty').classList.add('hide');
+  document.getElementById('hv-file-info').innerText = file.name + ' • ' + (file.size / 1048576).toFixed(2) + ' MB';
+  document.getElementById('hv-result-container').classList.add('hide');
+  document.getElementById('btn-generate-hv').disabled = false;
+}
+
+function handleHvFileSelect(e) {
+  processHvFile(e.target.files && e.target.files[0]);
+  e.target.value = '';
+}
+
+function clearHvVideo() {
+  hvFile = null; hvResultUrl = '';
+  const prev = document.getElementById('hv-preview');
+  if (prev) { try { if (prev.src) URL.revokeObjectURL(prev.src); } catch (e) {} prev.removeAttribute('src'); prev.load(); }
+  const rv = document.getElementById('hv-result-video');
+  if (rv) { rv.removeAttribute('src'); rv.load(); }
+  document.getElementById('hv-preview-wrap').classList.add('hide');
+  document.getElementById('hv-empty').classList.remove('hide');
+  document.getElementById('hv-file-info').innerText = '';
+  document.getElementById('hv-result-container').classList.add('hide');
+  document.getElementById('hv-loading').classList.add('hide');
+  document.getElementById('btn-generate-hv').disabled = true;
+}
+
+function downloadHvResult() {
+  if (!hvResultUrl) return showToast('Belum ada hasil', 'error');
+  const a = document.createElement('a');
+  a.href = hvResultUrl + '?download=1';
+  a.download = 'hd-video-' + Date.now() + '.mp4';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+async function handleGenerateHv() {
+  if (!loggedInUsername) return showToast('Harus login!', 'error');
+  if (!guardServerOnline('HD Video')) return;
+  if (!hvFile) return showToast('Pilih video dulu!', 'error');
+  const btn = document.getElementById('btn-generate-hv');
+  const btnText = document.getElementById('hv-btn-text');
+  const loadingEl = document.getElementById('hv-loading');
+  const statusText = document.getElementById('hv-status-text');
+  const fill = document.getElementById('hv-progress-fill');
+  btn.disabled = true; btnText.innerText = 'Memproses...';
+  loadingEl.classList.remove('hide'); fill.style.width = '5%'; statusText.innerText = 'Mengunggah & memproses video...';
+  document.getElementById('hv-result-container').classList.add('hide');
+  let pct = 5;
+  if (hvProgressTimer) clearInterval(hvProgressTimer);
+  hvProgressTimer = setInterval(function() { pct = Math.min(92, pct + 1.5); fill.style.width = pct + '%'; }, 1500);
+  try {
+    const res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: hvFile });
+    const data = await res.json();
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    if (!data.success) {
+      if (data.quotaInfo) { userQuotaData.usedQuota = (data.quotaInfo.usedQuota || 0) * 10; userQuotaData.totalQuota = (data.quotaInfo.totalQuota || 0) * 10; updateHvQuotaDisplay(); }
+      throw new Error(data.message || 'Gagal');
+    }
+    fill.style.width = '100%'; statusText.innerText = '✅ Berhasil!';
+    hvResultUrl = data.url;
+    const rv = document.getElementById('hv-result-video');
+    rv.src = data.url;
+    document.getElementById('hv-dims-info').innerText = data.before.width + 'x' + data.before.height + ' → ' + (data.after.width || '?') + 'x' + (data.after.height || '?');
+    document.getElementById('hv-result-note').innerText = 'Ukuran ' + (data.before.size / 1048576).toFixed(2) + ' MB → ' + (data.after.size / 1048576).toFixed(2) + ' MB • ' + data.seconds + ' detik • tersedia ' + data.expiresInMinutes + ' menit, segera download';
+    document.getElementById('hv-result-container').classList.remove('hide');
+    if (data.quotaInfo) { userQuotaData.usedQuota = (data.quotaInfo.usedQuota || 0) * 10; userQuotaData.totalQuota = (data.quotaInfo.totalQuota || 0) * 10; updateHvQuotaDisplay(); }
+    showToast('✅ Order ID: ' + data.orderId, 'order', 5000);
+    setTimeout(function() { loadingEl.classList.add('hide'); }, 1200);
+  } catch (err) {
+    statusText.innerText = '❌ Gagal';
+    showToast(err.message || 'Gagal', 'error', 4500);
+    setTimeout(function() { loadingEl.classList.add('hide'); }, 2500);
+    loadVerifiedEmails(true);
+  } finally {
+    if (hvProgressTimer) { clearInterval(hvProgressTimer); hvProgressTimer = null; }
+    btn.disabled = !hvFile; btnText.innerText = 'Generate HD Video';
+  }
+}
+
+// ====== ANALITIK ADMIN (data dari database) ======
 var analyticsTimer = null;
 var analyticsSeq = 0;
+var AN_TYPE_NAMES = { am:'Alight Motion', hd:'HD Foto', hdvideo:'HD Video', capcut:'CapCut Pro', ngl:'NGL Spam', lainnya:'Lainnya' };
 
 function startAdminAnalytics() {
   loadAdminAnalytics();
@@ -3371,18 +3552,10 @@ function startAdminAnalytics() {
   analyticsTimer = setInterval(function() {
     if (currentView !== 'analytics') { clearInterval(analyticsTimer); analyticsTimer = null; return; }
     if (!document.hidden) loadAdminAnalytics();
-  }, 30000);
+  }, 60000);
 }
-function analyticsNumber(n) {
-  return new Intl.NumberFormat('id-ID', { notation: 'compact', maximumFractionDigits: 2 }).format(n);
-}
-function analyticsBytes(n) {
-  var units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  var i = 0;
-  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return n.toLocaleString('id-ID', { maximumFractionDigits: 2 }) + ' ' + units[i];
-}
-function analyticsPercent(part, whole) { return whole ? part / whole * 100 : 0; }
+function analyticsNumber(n) { return Number(n || 0).toLocaleString('id-ID'); }
+function analyticsRupiah(n) { return 'Rp ' + Number(n || 0).toLocaleString('id-ID'); }
 function analyticsChart(values) {
   var max = Math.max.apply(null, values.concat([0])) || 1;
   var line = values.map(function(v, i) {
@@ -3391,6 +3564,11 @@ function analyticsChart(values) {
   return '<svg viewBox="0 0 300 64" preserveAspectRatio="none">' +
     '<polygon points="0,62 ' + line + ' 300,62" fill="rgba(76,201,240,0.18)"/>' +
     '<polyline points="' + line + '" fill="none" stroke="#4cc9f0" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>';
+}
+function analyticsTrend(now, before) {
+  if (!(before > 0)) return '<span style="font-size:11px; color:var(--text-2);">belum ada pembanding</span>';
+  var change = (now - before) / before * 100;
+  return '<span style="font-size:12px; color:' + (change >= 0 ? 'var(--ok)' : 'var(--err)') + ';">' + (change >= 0 ? '↗ ' : '↘ ') + Math.abs(change).toFixed(1).replace('.', ',') + '%</span>';
 }
 async function loadAdminAnalytics() {
   if (!isAdminUser) return;
@@ -3403,27 +3581,31 @@ async function loadAdminAnalytics() {
     if (seq !== analyticsSeq) return;
     if (!data.success) throw new Error(data.message || 'Gagal memuat');
     var metrics = [
-      { name: 'Request user (API)', get: function(d) { return d.r; }, show: analyticsNumber },
-      { name: 'Limit request terpakai', get: function(d) { return d.q; }, show: analyticsNumber },
-      { name: 'Data keluar (respons API ke user)', get: function(d) { return d.b; }, show: analyticsBytes },
-      { name: 'Data masuk (request dari user)', get: function(d) { return d.bi; }, show: analyticsBytes },
-      { name: 'Total kunjungan halaman', get: function(d) { return d.v; }, show: analyticsNumber },
-      { name: 'Tingkat hit cache halaman', rate: true, get: function(d) { return analyticsPercent(d.h, d.v); } },
-      { name: 'Tingkat kesalahan 5xx (API)', rate: true, bad: true, get: function(d) { return analyticsPercent(d.e, d.r); } }
+      { name: 'Request terpakai (dari order)', key: 'req', fmt: analyticsNumber },
+      { name: 'Order sukses', key: 'o', fmt: analyticsNumber },
+      { name: 'Pendapatan VIP', key: 'rev', fmt: analyticsRupiah }
     ];
-    list.innerHTML = metrics.map(function(m) {
-      var now = m.get(data.total);
-      var before = m.get(data.previous);
-      var value = m.rate ? now.toFixed(2).replace('.', ',') + '%' : m.show(now);
-      var trend = '<span style="font-size:11px; color:var(--text-2);">belum ada pembanding</span>';
-      if (before > 0) {
-        var change = (now - before) / before * 100;
-        var good = m.bad ? change <= 0 : change >= 0;
-        trend = '<span style="font-size:12px; color:' + (good ? 'var(--ok)' : 'var(--err)') + ';">' + (change >= 0 ? '↗ ' : '↘ ') + Math.abs(change).toFixed(1).replace('.', ',') + '%</span>';
-      }
-      return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + value + '</span>' + trend + analyticsChart(data.points.map(m.get)) + '</div>';
+    var html = metrics.map(function(m) {
+      return '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">' + m.name + '</div><span class="an-value">' + m.fmt(data.total[m.key]) + '</span>' + analyticsTrend(data.total[m.key], data.previous[m.key]) + analyticsChart(data.points.map(function(p) { return p[m.key]; })) + '</div>';
     }).join('');
-    note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • hanya request API user (heartbeat online & polling analitik tidak dihitung) • otomatis tiap 30 detik';
+    html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1);">User aktif</div><span class="an-value">' + analyticsNumber(data.activeUsers) + '</span>' + analyticsTrend(data.activeUsers, data.previousActiveUsers) + '</div>';
+    var types = Object.entries(data.byType || {}).sort(function(a, b) { return b[1] - a[1]; });
+    var typeMax = types.length ? types[0][1] : 1;
+    html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1); margin-bottom:6px;">Request per fitur</div>' + (types.length ? types.map(function(t) {
+      return '<div style="margin-bottom:6px;"><div style="display:flex; justify-content:space-between; font-size:11px;"><span>' + escapeHtml(AN_TYPE_NAMES[t[0]] || t[0]) + '</span><span class="mono">' + analyticsNumber(t[1]) + '</span></div><div class="prog" style="height:8px;"><div class="prog-fill" style="width:' + Math.round(t[1] / typeMax * 100) + '%;"></div></div></div>';
+    }).join('') : '<span style="font-size:11px; color:var(--text-2);">Belum ada order pada periode ini</span>') + '</div>';
+    html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1); margin-bottom:6px;">Pengguna terbanyak</div>' + ((data.topUsers || []).length ? data.topUsers.map(function(u, i) {
+      return '<div style="display:flex; justify-content:space-between; font-size:11.5px; padding:2px 0;"><span>' + (i + 1) + '. ' + escapeHtml(u.username) + '</span><span class="mono">' + analyticsNumber(u.requests) + '</span></div>';
+    }).join('') : '<span style="font-size:11px; color:var(--text-2);">Belum ada data</span>') + '</div>';
+    var sn = data.snapshot || {};
+    html += '<div class="an-card"><div style="font-size:11px; color:var(--text-1); margin-bottom:6px;">Kondisi limit user saat ini</div>' +
+      '<div style="display:flex; justify-content:space-between; font-size:11.5px;"><span>Total user</span><span class="mono">' + analyticsNumber(sn.users) + '</span></div>' +
+      '<div style="display:flex; justify-content:space-between; font-size:11.5px;"><span>User VIP aktif</span><span class="mono">' + analyticsNumber(sn.vip) + '</span></div>' +
+      '<div style="display:flex; justify-content:space-between; font-size:11.5px;"><span>Limit habis</span><span class="mono">' + analyticsNumber(sn.exhausted) + '</span></div>' +
+      '<div style="display:flex; justify-content:space-between; font-size:11.5px;"><span>Request terpakai / total</span><span class="mono">' + analyticsNumber(sn.used) + ' / ' + analyticsNumber(sn.limit) + '</span></div>' +
+      '<div style="display:flex; justify-content:space-between; font-size:11.5px;"><span>Sisa request</span><span class="mono">' + analyticsNumber(sn.remaining) + '</span></div></div>';
+    list.innerHTML = html;
+    note.textContent = 'Diperbarui ' + new Date().toLocaleTimeString('id-ID') + ' • dibaca dari database (1 order sukses = 10 request) • otomatis tiap 60 detik';
   } catch (e) {
     if (seq !== analyticsSeq) return;
     list.innerHTML = '';
@@ -5065,19 +5247,12 @@ function readBody(req) {
       if (size > 50 * 1024 * 1024) { reject(new Error('Payload too large')); req.destroy(); }
       body += chunk;
     });
-    req.on('end', () => {
-      req.analyticsBodyBytes = size;
-      if (size < 65536 && body.charAt(0) === '{') {
-        try { const p = JSON.parse(body); req.analyticsUser = p.username || p.adminUsername || p.currentUsername || ''; } catch (e) {}
-      }
-      resolve(body);
-    });
+    req.on('end', () => resolve(body));
     req.on('error', reject);
   });
 }
 
 const server = http.createServer(async (req, res) => {
-  analyticsTrack(req, res);
   const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
   let currentServerStatus = await getServerStatusFromDb();
 
@@ -5091,6 +5266,98 @@ const server = http.createServer(async (req, res) => {
       if (!item || item.exp < Date.now()) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
       res.writeHead(200, { 'Content-Type': item.contentType, 'Content-Length': item.buffer.length, 'Cache-Control': 'no-store' });
       res.end(item.buffer);
+
+    } else if (parsedUrl.pathname.indexOf('/api/hd-video/result/') === 0 && (req.method === 'GET' || req.method === 'HEAD')) {
+      const hvTok = parsedUrl.pathname.slice('/api/hd-video/result/'.length);
+      const hvItem = /^[a-f0-9]{32}$/.test(hvTok) ? hdVideoResults.get(hvTok) : null;
+      if (!hvItem || hvItem.exp < Date.now() || !fs.existsSync(hvItem.path)) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
+      const hvTotal = hvItem.size;
+      const hvHeaders = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' };
+      if (parsedUrl.searchParams.get('download') === '1') hvHeaders['Content-Disposition'] = 'attachment; filename="hd-video-' + hvTok.slice(0, 8) + '.mp4"';
+      let hvStart = 0, hvEnd = hvTotal - 1, hvCode = 200;
+      const hvRange = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+      if (hvRange && (hvRange[1] || hvRange[2])) {
+        if (hvRange[1] === '') hvStart = Math.max(0, hvTotal - Number(hvRange[2]));
+        else { hvStart = Number(hvRange[1]); if (hvRange[2] !== '') hvEnd = Math.min(hvEnd, Number(hvRange[2])); }
+        if (hvStart > hvEnd || hvStart >= hvTotal) { res.writeHead(416, { 'Content-Range': 'bytes */' + hvTotal }); return res.end(); }
+        hvCode = 206;
+        hvHeaders['Content-Range'] = 'bytes ' + hvStart + '-' + hvEnd + '/' + hvTotal;
+      }
+      hvHeaders['Content-Length'] = hvEnd - hvStart + 1;
+      res.writeHead(hvCode, hvHeaders);
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(hvItem.path, { start: hvStart, end: hvEnd }).pipe(res);
+
+    } else if (parsedUrl.pathname === '/api/hd-video' && req.method === 'POST') {
+      // Body = file video mentah (application/octet-stream). Identitas lewat header X-Username & X-Token.
+      const hvUser = String(req.headers['x-username'] || '').toLowerCase();
+      const hvToken = String(req.headers['x-token'] || '');
+      if (!hvUser || /[.#$\[\]\/\s]/.test(hvUser) || !(await validateSessionToken(hvUser, hvToken))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid. Silakan login ulang.' });
+      await checkAndExpireBonusQuota(hvUser);
+      const hvUserObj = await getUserFromDb(hvUser);
+      if (!hvUserObj) return jsonResponse(res, 403, { success: false, message: 'User tidak valid!' });
+      if (currentServerStatus !== 'online' && !hvUserObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Server offline!' });
+      try { await checkFeatureAccessForUser(hvUser, 'hdvideo'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
+      const hvUsed0 = hvUserObj.activatedEmails ? hvUserObj.activatedEmails.length : 0;
+      const hvTotal0 = Number(hvUserObj.baseQuota || BASE_QUOTA) + Number(hvUserObj.bonusQuota || 0);
+      if (!hvUserObj.isAdmin && hvUsed0 >= hvTotal0) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
+      if (Number(req.headers['content-length'] || 0) > HV_MAX_BYTES) return jsonResponse(res, 413, { success: false, message: 'Ukuran video terlalu besar (maks 50MB).' });
+      if (hdVideoBusy >= HV_MAX_CONCURRENT) return jsonResponse(res, 429, { success: false, message: 'Server sedang memproses video lain. Coba lagi sebentar.' });
+      hdVideoBusy++;
+      const hvJob = 'hv_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
+      const hvIn = path.join(HV_DIR, hvJob + '_in.bin');
+      const hvOut = path.join(HV_DIR, hvJob + '_out.mp4');
+      try {
+        try { await saveRequestToFile(req, hvIn, HV_MAX_BYTES); }
+        catch (e) { return jsonResponse(res, 400, { success: false, message: publicErr(e, 'Gagal menerima video') }); }
+        let hvMeta;
+        try { hvMeta = await hdVideoProbe(hvIn); }
+        catch (e) { return jsonResponse(res, 500, { success: false, message: publicErr(e, 'Gagal membaca video') }); }
+        if (!hvMeta.width || !hvMeta.height) return jsonResponse(res, 400, { success: false, message: 'File bukan video yang valid.' });
+        if (hvMeta.duration > HV_MAX_SECONDS + 0.5) return jsonResponse(res, 400, { success: false, message: 'Durasi video maksimal ' + HV_MAX_SECONDS + ' detik.' });
+        if (hvMeta.width * hvMeta.height > HV_MAX_PIXELS) return jsonResponse(res, 400, { success: false, message: 'Resolusi video maksimal 1920x1080.' });
+
+        // Validasi lolos -> baru potong limit request (sama dengan fitur lain)
+        let hvQuota;
+        try { hvQuota = await consumeFeatureQuota(hvUser, 'hdvideo'); }
+        catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
+
+        const hvStarted = Date.now();
+        try { await hdVideoEnhance(hvIn, hvOut, hvMeta.audio); }
+        catch (encErr) {
+          console.error('[HD VIDEO] Gagal:', encErr && (encErr.stderr || encErr.message));
+          hdVideoUnlink(hvOut);
+          let refilled = false;
+          if (!hvUserObj.isAdmin) { try { refilled = await refillQuotaIfNeeded(hvUser, hvQuota.quotaEntry); } catch (e) {} }
+          const ru = await getUserFromDb(hvUser);
+          const rUsed = ru && ru.activatedEmails ? ru.activatedEmails.length : 0;
+          const rTotal = ru ? Number(ru.baseQuota || BASE_QUOTA) + Number(ru.bonusQuota || 0) : hvTotal0;
+          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD Video gagal diproses. Limit Request dikembalikan.' : 'HD Video gagal diproses.', quotaInfo: { usedQuota: rUsed, totalQuota: rTotal } });
+        }
+
+        const hvOutStat = fs.statSync(hvOut);
+        let hvOutMeta = {};
+        try { hvOutMeta = await hdVideoProbe(hvOut); } catch (e) {}
+        const hvResTok = crypto.randomBytes(16).toString('hex');
+        hdVideoResults.set(hvResTok, { path: hvOut, size: hvOutStat.size, exp: Date.now() + HV_RESULT_TTL_MS });
+        const hvOrderId = generateOrderId('HV');
+        await saveOrderToDb(hvOrderId, { orderId: hvOrderId, username: hvUser, type: 'hdvideo', detail: 'HD Video • ' + hvMeta.width + 'x' + hvMeta.height + ' → ' + (hvOutMeta.width || '?') + 'x' + (hvOutMeta.height || '?') + ' • ' + Math.round(hvMeta.duration) + 's', result: 'Upscale video berhasil', timestamp: Date.now(), quotaEntry: hvQuota.quotaEntry });
+        const fu = await getUserFromDb(hvUser);
+        const fUsed = fu && fu.activatedEmails ? fu.activatedEmails.length : 0;
+        const fTotal = fu ? Number(fu.baseQuota || BASE_QUOTA) + Number(fu.bonusQuota || 0) : hvTotal0;
+        jsonResponse(res, 200, {
+          success: true, orderId: hvOrderId,
+          url: '/api/hd-video/result/' + hvResTok,
+          before: { width: hvMeta.width, height: hvMeta.height, duration: hvMeta.duration, size: fs.existsSync(hvIn) ? fs.statSync(hvIn).size : 0 },
+          after: { width: hvOutMeta.width || null, height: hvOutMeta.height || null, size: hvOutStat.size },
+          seconds: Math.round((Date.now() - hvStarted) / 100) / 10,
+          expiresInMinutes: Math.round(HV_RESULT_TTL_MS / 60000),
+          quotaInfo: { usedQuota: fUsed, totalQuota: fTotal }
+        });
+      } finally {
+        hdVideoBusy--;
+        hdVideoUnlink(hvIn);
+      }
 
     } else if (parsedUrl.pathname === '/sw.js' && req.method === 'GET') {
       res.writeHead(200, {
@@ -5309,7 +5576,7 @@ const server = http.createServer(async (req, res) => {
       const adminObj = await getUserFromDb(username);
       if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
       const featureKey = resolveFeatureId(p.featureId);
-      if (!featureKey) return jsonResponse(res, 400, { success:false, message:'Fitur ini tidak bisa diatur admin. Hanya AM, HD Foto, CapCut, dan NGL.' });
+      if (!featureKey) return jsonResponse(res, 400, { success:false, message:'Fitur ini tidak bisa diatur admin. Hanya AM, HD Foto, HD Video, CapCut, dan NGL.' });
       const settings = await getFeatureAccessFromDb();
       settings[featureKey] = { enabled: !!p.enabled, vipOnly: !!p.vipOnly };
       await saveFeatureAccessToDb(settings);
@@ -5327,6 +5594,7 @@ const server = http.createServer(async (req, res) => {
         const referral = String(parsedUrl.searchParams.get('referral') || 'referral').trim() || 'referral';
         const apiUrl = CAPCUT_API_URL + '?referral=' + encodeURIComponent(referral) + '&apikey=' + encodeURIComponent(CAPCUT_API_KEY);
         await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
+        try { const oid = generateOrderId('CC'); await saveOrderToDb(oid, { orderId: oid, username, type: 'capcut', detail: 'CapCut Pro • referral ' + referral, result: 'CapCut Pro berhasil diproses', timestamp: Date.now(), quotaEntry: quota.quotaEntry }); } catch (e) {}
         const u = await getUserFromDb(username);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
@@ -5354,6 +5622,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const apiUrl = NGL_API_URL + '?username=' + encodeURIComponent(targetUsername) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count) + '&apikey=' + encodeURIComponent(NGL_API_KEY);
         await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
+        try { const oid = generateOrderId('NG'); await saveOrderToDb(oid, { orderId: oid, username: requester, type: 'ngl', detail: 'NGL Spam • @' + targetUsername + ' • ' + count + ' pesan', result: 'NGL Spam berhasil diproses', timestamp: Date.now(), quotaEntry: quota.quotaEntry }); } catch (e) {}
         const u = await getUserFromDb(requester);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
@@ -5414,7 +5683,6 @@ const server = http.createServer(async (req, res) => {
         if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
         if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
         await saveUserToDb(cleanUser, userObj);
-        analyticsQuota(cleanUser, 10);
       }
 
       let upResult;
@@ -6197,7 +6465,6 @@ const server = http.createServer(async (req, res) => {
         if (userObj.activatedEmails.length >= ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = now;
         if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = now; userObj.bonusGrantedAt = userObj.bonusGrantedAt || now; }
         await saveUserToDb(cleanUser, userObj);
-        analyticsQuota(cleanUser, 10);
       }
       try {
         await am.magiclink(email);
