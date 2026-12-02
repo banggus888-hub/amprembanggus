@@ -1101,20 +1101,45 @@ if (!HV_FFMPEG) {
 }
 const HV_MAX_DIRECT_BYTES = 4 * 1024 * 1024; // Batas aman body request langsung ke Vercel
 const HV_MAX_URL_BYTES = 200 * 1024 * 1024; // Video besar gunakan URL
+const HV_MAX_CHUNKED_BYTES = 200 * 1024 * 1024; // Upload bertahap (chunk) dari perangkat user, maks 200MB
+const HV_MAX_CHUNK_BYTES = 4 * 1024 * 1024; // Ukuran 1 chunk (client mengirim 3MB, aman di bawah batas body Vercel)
+const HV_MAX_CHUNKS = 120;
+const HV_CHUNK_DIR = path.join(os.tmpdir(), 'am-hdvideo-chunks');
+if (!fs.existsSync(HV_CHUNK_DIR)) fs.mkdirSync(HV_CHUNK_DIR, { recursive: true });
 const HV_MAX_SECONDS = 60;
 const HV_MAX_PIXELS = 1920 * 1080;
-const HV_TIMEOUT_MS = 8 * 60 * 1000;
+const HV_TIMEOUT_MS = (Number(process.env.HV_TIMEOUT_SECONDS) || 480) * 1000; // total waktu proses (semua percobaan), bisa diatur lewat env HV_TIMEOUT_SECONDS
+const HV_MAX_OUT_PIXELS = 2560 * 1440; // batas resolusi hasil agar video besar tidak menjadi 4K yang terlalu berat
+const HV_MAX_FPS = 30; // video 60fps diturunkan ke 30fps saat proses agar lebih cepat
+const HV_FFMPEG_BUFFER = 32 * 1024 * 1024;
 const HV_RESULT_TTL_MS = 15 * 60 * 1000;
 const HV_MAX_CONCURRENT = 1;
 const HV_DIR = path.join(os.tmpdir(), 'am-hdvideo');
 if (!fs.existsSync(HV_DIR)) fs.mkdirSync(HV_DIR, { recursive: true });
 const hdVideoResults = new Map();
 let hdVideoBusy = 0;
-const HV_FILTER_CHAINS = [
-  'scale=iw*2:ih*2:flags=lanczos,hqdn3d=1:0.8:6:6,unsharp=5:5:0.8:5:5:0.4,eq=contrast=1.06:saturation=1.10:brightness=0.02',
-  'scale=iw*2:ih*2:flags=lanczos,unsharp=5:5:0.8:5:5:0.4',
-  'scale=iw*2:ih*2:flags=bicubic'
-];
+function hdVideoEven(n) { n = Math.round(n); return Math.max(2, n - (n % 2)); }
+// Rencana proses menyesuaikan beban video: video besar/berat memakai filter lebih ringan & preset lebih cepat
+function hdVideoPlan(meta) {
+  const w = meta.width, h = meta.height;
+  let f = Math.min(2, Math.sqrt(HV_MAX_OUT_PIXELS / (w * h)));
+  if (f < 1.1) f = 1;
+  const ow = hdVideoEven(w * f), oh = hdVideoEven(h * f);
+  const limitFps = !!(meta.fps && meta.fps > HV_MAX_FPS + 0.5);
+  const outFps = limitFps ? HV_MAX_FPS : (meta.fps || 30);
+  const load = ow * oh * Math.max(1, meta.duration || 1) * outFps;
+  const pre = (limitFps ? ['fps=' + HV_MAX_FPS] : []);
+  const mk = (parts) => { const a = parts.filter(Boolean); return a.length ? a.join(',') : 'null'; };
+  const scaleLanczos = f > 1 ? 'scale=' + ow + ':' + oh + ':flags=lanczos' : '';
+  const scaleBicubic = f > 1 ? 'scale=' + ow + ':' + oh + ':flags=bicubic' : '';
+  const tiers = [
+    { vf: mk([...pre, scaleLanczos, 'hqdn3d=1:0.8:6:6', 'unsharp=5:5:0.8:5:5:0.4', 'eq=contrast=1.06:saturation=1.10:brightness=0.02']), preset: 'veryfast', crf: 20 },
+    { vf: mk([...pre, scaleLanczos, 'unsharp=5:5:0.8:5:5:0.4']), preset: 'veryfast', crf: 21 },
+    { vf: mk([...pre, scaleBicubic]), preset: 'ultrafast', crf: 23 }
+  ];
+  const start = load > 5e9 ? 2 : (load > 2.5e9 ? 1 : 0);
+  return { attempts: tiers.slice(start), outW: ow, outH: oh, factor: f };
+}
 function hdVideoUnlink(p) { try { if (p && fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {} }
 setInterval(() => {
   const now = Date.now();
@@ -1126,6 +1151,41 @@ setInterval(() => {
     }
   } catch (e) {}
 }, 60 * 1000).unref();
+
+// ====== HD VIDEO: UPLOAD BERTAHAP (CHUNK) ======
+function hvChunkSessionDir(username, uploadId) {
+  const owner = crypto.createHash('sha1').update(String(username)).digest('hex').slice(0, 8);
+  return path.join(HV_CHUNK_DIR, owner + '_' + uploadId);
+}
+function hvChunkName(i) { return 'chunk_' + String(i).padStart(6, '0'); }
+function hvChunkMissing(dir, total) {
+  const missing = [];
+  for (let i = 0; i < total; i++) { if (!fs.existsSync(path.join(dir, hvChunkName(i)))) missing.push(i); }
+  return missing;
+}
+function hvChunkCleanup(dir) { try { if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {} }
+function hvAssembleChunks(dir, total, outPath, maxBytes) {
+  const fd = fs.openSync(outPath, 'w');
+  let size = 0;
+  try {
+    for (let i = 0; i < total; i++) {
+      const buf = fs.readFileSync(path.join(dir, hvChunkName(i)));
+      size += buf.length;
+      if (size > maxBytes) throw safeErr('Ukuran video terlalu besar (maks ' + Math.round(maxBytes / 1048576) + 'MB).');
+      fs.writeSync(fd, buf, 0, buf.length);
+    }
+  } finally { try { fs.closeSync(fd); } catch (e) {} }
+  return size;
+}
+setInterval(() => {
+  const now = Date.now();
+  try {
+    for (const f of fs.readdirSync(HV_CHUNK_DIR)) {
+      const fp = path.join(HV_CHUNK_DIR, f);
+      try { if (now - fs.statSync(fp).mtimeMs > 30 * 60 * 1000) fs.rmSync(fp, { recursive: true, force: true }); } catch (e) {}
+    }
+  } catch (e) {}
+}, 5 * 60 * 1000).unref();
 
 function saveRequestToFile(req, filePath, maxBytes) {
   return new Promise((resolve, reject) => {
@@ -1213,14 +1273,16 @@ function downloadRemoteVideoToFile(urlStr, filePath, maxBytes, redirectsLeft = 4
 async function hdVideoProbe(filePath) {
   let stderr = '';
   try {
-    await execFileAsync(HV_FFMPEG, ['-hide_banner', '-i', filePath], { timeout: 20000 });
+    await execFileAsync(HV_FFMPEG, ['-hide_banner', '-i', filePath], { timeout: 20000, maxBuffer: HV_FFMPEG_BUFFER });
   } catch (error) {
     if (error && error.code === 'ENOENT') { console.error('[HD VIDEO] ffmpeg tidak ditemukan:', HV_FFMPEG); throw safeErr('Layanan HD Video belum siap di server.'); }
     stderr = String((error && error.stderr) || '');
   }
   const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
   const resMatch = stderr.match(/Video:.*?(\d{2,5})x(\d{2,5})/);
+  const fpsMatch = stderr.match(/Video:[^\n]*?,\s*(\d+(?:\.\d+)?)\s*fps/);
   return {
+    fps: fpsMatch ? Number(fpsMatch[1]) : null,
     width: resMatch ? Number(resMatch[1]) : null,
     height: resMatch ? Number(resMatch[2]) : null,
     duration: durMatch ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : 0,
@@ -1228,25 +1290,37 @@ async function hdVideoProbe(filePath) {
   };
 }
 
-async function hdVideoEnhance(inputPath, outPath, hasAudio) {
-  let lastErr = null;
-  for (const filter of HV_FILTER_CHAINS) {
+async function hdVideoEnhance(inputPath, outPath, meta) {
+  const plan = hdVideoPlan(meta);
+  const deadline = Date.now() + HV_TIMEOUT_MS;
+  let lastErr = null, timedOut = false;
+  for (let i = 0; i < plan.attempts.length; i++) {
+    const a = plan.attempts[i];
+    const isLast = i === plan.attempts.length - 1;
+    const remaining = deadline - Date.now();
+    if (remaining < 15000) break;
+    // Percobaan pertama tidak boleh menghabiskan seluruh waktu: sisakan waktu untuk percobaan yang lebih ringan
+    const timeout = isLast ? remaining : Math.max(15000, Math.floor(remaining * 0.6));
     try {
       await execFileAsync(HV_FFMPEG, [
-        '-y', '-hide_banner', '-nostdin', '-loglevel', 'warning',
-        '-i', inputPath, '-vf', filter,
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-        ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
+        '-y', '-hide_banner', '-nostdin', '-loglevel', 'error',
+        '-i', inputPath, '-vf', a.vf,
+        '-c:v', 'libx264', '-preset', a.preset, '-crf', String(a.crf), '-pix_fmt', 'yuv420p', '-threads', '0',
+        ...(meta.audio ? ['-c:a', 'aac', '-b:a', '128k'] : ['-an']),
         '-movflags', '+faststart', outPath
-      ], { timeout: HV_TIMEOUT_MS });
+      ], { timeout, maxBuffer: HV_FFMPEG_BUFFER });
       if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1024) throw new Error('Output video kosong/tidak valid.');
       return;
     } catch (error) {
       lastErr = error;
+      if (error && (error.killed || error.signal === 'SIGTERM')) timedOut = true;
+      console.error('[HD VIDEO] Percobaan ' + (i + 1) + '/' + plan.attempts.length + ' gagal:', String((error && (error.stderr || error.message)) || '').slice(0, 300));
       hdVideoUnlink(outPath);
     }
   }
-  throw lastErr || new Error('Semua filter enhance gagal.');
+  const finalErr = lastErr || new Error('Semua filter enhance gagal.');
+  if (timedOut) finalErr.hvTimeout = true;
+  throw finalErr;
 }
 
 // ====== GENERATE ORDER ID ======
@@ -2218,7 +2292,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="stat" style="border-color:rgba(34,211,238,0.3);"><div><div class="stat-label">Biaya</div><div class="stat-value">10 request</div></div></div>
       </div>
       <div style="padding:10px 12px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.25); border-radius:10px; font-size:11px; color:var(--info);">
-        <strong>Limit Request</strong> sama dengan semua fitur. Setiap HD Video sukses = -10 request, otomatis dikembalikan jika gagal. Upload langsung maksimal 4MB karena batas request Vercel. Untuk video lebih besar (termasuk >50MB), gunakan URL video. Durasi 60 detik, resolusi 1080p.
+        <strong>Limit Request</strong> sama dengan semua fitur. Setiap HD Video sukses = -10 request, otomatis dikembalikan jika gagal. Video lebih dari 4MB diunggah otomatis secara bertahap (maks 200MB), tanpa error batas request. Bisa juga memakai URL video. Durasi 60 detik, resolusi 1080p. Video berat diproses otomatis dengan mode lebih ringan (hasil maks 2560x1440, 60fps menjadi 30fps) agar tidak gagal.
       </div>
       <div class="card" style="border-color:rgba(34,211,238,0.3); display:flex; flex-direction:column; gap:12px;">
         <div class="section-head" style="color:#67e8f9;">Upload Video</div>
@@ -2226,7 +2300,7 @@ const htmlTemplate = `<!DOCTYPE html>
           <div id="hv-empty" style="display:flex; flex-direction:column; align-items:center; gap:6px;">
             <div style="font-size:30px;">🎬</div>
             <div style="font-weight:700; font-size:12.5px;">Tap untuk pilih video</div>
-            <div style="font-size:10.5px; color:var(--text-2);">MP4, MOV, WEBM • Maks 4MB via upload • 60 detik</div>
+            <div style="font-size:10.5px; color:var(--text-2);">MP4, MOV, WEBM • Maks 200MB • 60 detik</div>
           </div>
           <div id="hv-preview-wrap" class="hide" style="width:100%;">
             <video id="hv-preview" controls playsinline muted preload="metadata" style="max-width:100%; max-height:240px; border-radius:8px; display:block; margin:0 auto;" onclick="event.preventDefault()"></video>
@@ -2236,7 +2310,7 @@ const htmlTemplate = `<!DOCTYPE html>
         <input type="file" id="hv-file-input" accept="video/*" onchange="handleHvFileSelect(event)" style="display:none;">
         <div style="display:flex; gap:8px; align-items:center;"><div style="height:1px; background:var(--line); flex:1;"></div><span style="font-size:10px; color:var(--text-2);">ATAU URL VIDEO</span><div style="height:1px; background:var(--line); flex:1;"></div></div>
         <input type="url" id="hv-url-input" class="inp" placeholder="https://contoh.com/video.mp4" oninput="handleHvUrlInput()">
-        <div style="font-size:10px; color:var(--text-2);">Gunakan URL publik yang bisa diakses server. Mode URL untuk video besar.</div>
+        <div style="font-size:10px; color:var(--text-2);">Atau gunakan URL publik yang bisa diakses server.</div>
         <div style="display:flex; gap:8px;">
           <button id="btn-generate-hv" onclick="handleGenerateHv()" class="btn btn-hd" style="flex:1;" disabled><span id="hv-btn-text">Generate HD Video</span></button>
           <button onclick="clearHvVideo()" class="btn btn-ghost">Reset</button>
@@ -3532,8 +3606,10 @@ async function handleGenerateHd() {
 let hvFile = null;
 let hvResultUrl = '';
 let hvProgressTimer = null;
-const HV_MAX_FILE_BYTES = 4 * 1024 * 1024;
-const HV_DIRECT_LIMIT_LABEL = '4MB';
+const HV_MAX_FILE_BYTES = 200 * 1024 * 1024;
+const HV_DIRECT_BYTES = 3 * 1024 * 1024; // di bawah ini dikirim langsung, di atas ini diunggah bertahap
+const HV_CHUNK_SIZE = 3 * 1024 * 1024;
+const HV_DIRECT_LIMIT_LABEL = '200MB';
 
 function updateHvQuotaDisplay() {
   const el = document.getElementById('hv-quota-display');
@@ -3559,7 +3635,7 @@ async function loadHvAccess() {
 function processHvFile(file) {
   if (!file) return;
   if (String(file.type).indexOf('video/') !== 0) return showToast('File harus berupa video', 'error');
-  if (file.size > HV_MAX_FILE_BYTES) return showToast('Upload langsung maksimal 4MB di Vercel. Untuk video lebih besar gunakan URL.', 'error');
+  if (file.size > HV_MAX_FILE_BYTES) return showToast('Ukuran video maksimal 200MB. Untuk video lebih besar gunakan URL.', 'error');
   const urlInput = document.getElementById('hv-url-input');
   if (urlInput) urlInput.value = '';
   hvFile = file;
@@ -3637,12 +3713,61 @@ async function handleGenerateHv() {
     if (hvUrl) {
       statusText.innerText = 'Mengambil video dari URL...';
       res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: JSON.stringify({ url: hvUrl }) });
-    } else {
+    } else if (hvFile.size <= HV_DIRECT_BYTES) {
       res = await fetch('/api/hd-video', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' }, body: hvFile });
+    } else {
+      // Video besar: unggah per potongan 3MB (tidak kena batas body 4MB), lalu server menggabung & memproses
+      if (hvProgressTimer) { clearInterval(hvProgressTimer); hvProgressTimer = null; }
+      const total = Math.ceil(hvFile.size / HV_CHUNK_SIZE);
+      const rnd = new Uint8Array(16); crypto.getRandomValues(rnd);
+      const uploadId = Array.from(rnd).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+      const authHeaders = { 'X-Username': loggedInUsername, 'X-Token': localStorage.getItem('authToken') || '' };
+      let sent = 0;
+      const sendChunk = async function(i) {
+        const blob = hvFile.slice(i * HV_CHUNK_SIZE, Math.min(hvFile.size, (i + 1) * HV_CHUNK_SIZE));
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const r = await fetch('/api/hd-video/chunk', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/octet-stream', 'X-Upload-Id': uploadId, 'X-Chunk-Index': String(i), 'X-Total-Chunks': String(total) }, authHeaders), body: blob });
+            const t = await r.text(); let d = null; try { d = JSON.parse(t); } catch (e) {}
+            if (r.ok && d && d.success) return;
+            if (d && d.message && (r.status === 401 || r.status === 403 || r.status === 400 || r.status === 413)) throw Object.assign(new Error(d.message), { fatal: true });
+            lastErr = new Error((d && d.message) || 'Gagal mengunggah potongan video.');
+          } catch (e) { if (e.fatal) throw e; lastErr = e; }
+          await new Promise(function(ok) { setTimeout(ok, 800 * attempt); });
+        }
+        throw lastErr || new Error('Gagal mengunggah potongan video.');
+      };
+      const uploadList = async function(list) {
+        for (const i of list) {
+          statusText.innerText = 'Mengunggah video ' + (sent + 1) + '/' + total + '...';
+          await sendChunk(i);
+          sent++;
+          fill.style.width = (5 + Math.round(sent / total * 55)) + '%';
+        }
+      };
+      await uploadList(Array.from({ length: total }, function(_, i) { return i; }));
+      statusText.innerText = 'Menggabungkan & memproses video...';
+      pct = 62; fill.style.width = pct + '%';
+      hvProgressTimer = setInterval(function() { pct = Math.min(92, pct + 1.5); fill.style.width = pct + '%'; }, 1500);
+      const finalize = function() { return fetch('/api/hd-video', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders), body: JSON.stringify({ uploadId: uploadId, totalChunks: total }) }); };
+      res = await finalize();
+      if (res.status === 409) {
+        // Ada potongan yang hilang (mis. server berpindah instance): unggah ulang yang hilang saja, coba sekali lagi
+        let miss = null; try { miss = JSON.parse(await res.clone().text()); } catch (e) {}
+        if (miss && Array.isArray(miss.missing) && miss.missing.length) {
+          sent = total - miss.missing.length;
+          if (hvProgressTimer) { clearInterval(hvProgressTimer); hvProgressTimer = null; }
+          await uploadList(miss.missing);
+          statusText.innerText = 'Menggabungkan & memproses video...';
+          hvProgressTimer = setInterval(function() { pct = Math.min(92, pct + 1.5); fill.style.width = pct + '%'; }, 1500);
+          res = await finalize();
+        }
+      }
     }
     const raw = await res.text();
     let data;
-    try { data = JSON.parse(raw); } catch (e) { throw new Error(raw.slice(0, 300) || 'Server mengembalikan respons yang tidak valid.'); }
+    try { data = JSON.parse(raw); } catch (e) { throw new Error((res.status === 502 || res.status === 503 || res.status === 504) ? 'Server timeout saat memproses video. Coba video yang lebih pendek atau resolusi lebih kecil.' : (raw.slice(0, 120) || 'Server mengembalikan respons yang tidak valid.')); }
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
     if (!data.success) {
       if (data.quotaInfo) { userQuotaData.usedQuota = (data.quotaInfo.usedQuota || 0) * 10; userQuotaData.totalQuota = (data.quotaInfo.totalQuota || 0) * 10; updateHvQuotaDisplay(); }
@@ -5421,6 +5546,28 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'HEAD') return res.end();
       fs.createReadStream(hvItem.path, { start: hvStart, end: hvEnd }).pipe(res);
 
+    } else if (parsedUrl.pathname === '/api/hd-video/chunk' && req.method === 'POST') {
+      // Terima 1 potongan video (application/octet-stream). Header: X-Username, X-Token, X-Upload-Id, X-Chunk-Index, X-Total-Chunks
+      const ckUser = String(req.headers['x-username'] || '').toLowerCase();
+      const ckToken = String(req.headers['x-token'] || '');
+      if (!ckUser || /[.#$\[\]\/\s]/.test(ckUser) || !(await validateSessionToken(ckUser, ckToken))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid. Silakan login ulang.' });
+      const ckUploadId = String(req.headers['x-upload-id'] || '');
+      const ckIndex = Number(req.headers['x-chunk-index']);
+      const ckTotal = Number(req.headers['x-total-chunks']);
+      if (!/^[a-f0-9]{16,64}$/.test(ckUploadId)) return jsonResponse(res, 400, { success: false, message: 'ID upload tidak valid.' });
+      if (!Number.isInteger(ckIndex) || !Number.isInteger(ckTotal) || ckTotal < 1 || ckTotal > HV_MAX_CHUNKS || ckIndex < 0 || ckIndex >= ckTotal) return jsonResponse(res, 400, { success: false, message: 'Data potongan video tidak valid.' });
+      if (Number(req.headers['content-length'] || 0) > HV_MAX_CHUNK_BYTES) return jsonResponse(res, 413, { success: false, message: 'Potongan video terlalu besar.' });
+      const ckUserObj = await getUserFromDb(ckUser);
+      if (!ckUserObj) return jsonResponse(res, 403, { success: false, message: 'User tidak valid!' });
+      try { await checkFeatureAccessForUser(ckUser, 'hdvideo'); } catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
+      const ckDir = hvChunkSessionDir(ckUser, ckUploadId);
+      if (!fs.existsSync(ckDir)) fs.mkdirSync(ckDir, { recursive: true });
+      const ckFinal = path.join(ckDir, hvChunkName(ckIndex));
+      const ckTmp = ckFinal + '.tmp';
+      try { await saveRequestToFile(req, ckTmp, HV_MAX_CHUNK_BYTES); fs.renameSync(ckTmp, ckFinal); }
+      catch (e) { try { fs.unlinkSync(ckTmp); } catch (x) {} return jsonResponse(res, 400, { success: false, message: publicErr(e, 'Gagal menerima potongan video') }); }
+      jsonResponse(res, 200, { success: true, chunkIndex: ckIndex });
+
     } else if (parsedUrl.pathname === '/api/hd-video' && req.method === 'POST') {
       // Body = file video mentah (application/octet-stream). Identitas lewat header X-Username & X-Token.
       const hvUser = String(req.headers['x-username'] || '').toLowerCase();
@@ -5434,16 +5581,26 @@ const server = http.createServer(async (req, res) => {
       const hvUsed0 = hvUserObj.activatedEmails ? hvUserObj.activatedEmails.length : 0;
       const hvTotal0 = Number(hvUserObj.baseQuota || BASE_QUOTA) + Number(hvUserObj.bonusQuota || 0);
       if (!hvUserObj.isAdmin && hvUsed0 >= hvTotal0) return jsonResponse(res, 403, { success: false, message: 'Limit request habis!' });
-      const isUrlMode = String(req.headers['content-type'] || '').toLowerCase().includes('application/json');
-      let hvUrl = '';
-      if (isUrlMode) {
+      const isJsonMode = String(req.headers['content-type'] || '').toLowerCase().includes('application/json');
+      let hvUrl = '', hvUploadId = '', hvTotalChunks = 0, hvChunkDir = '';
+      if (isJsonMode) {
         let hvBody = {};
-        try { hvBody = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) { return jsonResponse(res, 400, { success: false, message: 'Body URL video tidak valid.' }); }
+        try { hvBody = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) { return jsonResponse(res, 400, { success: false, message: 'Body video tidak valid.' }); }
         hvUrl = String(hvBody.url || '').trim();
-        if (!hvUrl) return jsonResponse(res, 400, { success: false, message: 'URL video diperlukan.' });
+        hvUploadId = String(hvBody.uploadId || '').trim();
+        hvTotalChunks = Number(hvBody.totalChunks || 0);
+        if (!hvUrl && !hvUploadId) return jsonResponse(res, 400, { success: false, message: 'URL video atau data upload diperlukan.' });
+        if (!hvUrl) {
+          if (!/^[a-f0-9]{16,64}$/.test(hvUploadId) || !Number.isInteger(hvTotalChunks) || hvTotalChunks < 1 || hvTotalChunks > HV_MAX_CHUNKS) return jsonResponse(res, 400, { success: false, message: 'Data upload video tidak valid.' });
+          hvChunkDir = hvChunkSessionDir(hvUser, hvUploadId);
+          const hvMissing = fs.existsSync(hvChunkDir) ? hvChunkMissing(hvChunkDir, hvTotalChunks) : Array.from({ length: hvTotalChunks }, (_, i) => i);
+          if (hvMissing.length) return jsonResponse(res, 409, { success: false, missing: hvMissing, message: 'Potongan video belum lengkap (' + (hvTotalChunks - hvMissing.length) + '/' + hvTotalChunks + '). Coba unggah ulang.' });
+        }
       } else if (Number(req.headers['content-length'] || 0) > HV_MAX_DIRECT_BYTES) {
-        return jsonResponse(res, 413, { success: false, message: 'Upload langsung maksimal 4MB di Vercel. Untuk video lebih besar gunakan URL video.' });
+        return jsonResponse(res, 413, { success: false, message: 'Video lebih dari 4MB harus diunggah bertahap. Muat ulang halaman lalu coba lagi.' });
       }
+      const isUrlMode = !!hvUrl;
+      const isChunkMode = !hvUrl && !!hvUploadId;
       if (hdVideoBusy >= HV_MAX_CONCURRENT) return jsonResponse(res, 429, { success: false, message: 'Server sedang memproses video lain. Coba lagi sebentar.' });
       hdVideoBusy++;
       const hvJob = 'hv_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
@@ -5452,6 +5609,7 @@ const server = http.createServer(async (req, res) => {
       try {
         try {
           if (isUrlMode) await downloadRemoteVideoToFile(hvUrl, hvIn, HV_MAX_URL_BYTES);
+          else if (isChunkMode) hvAssembleChunks(hvChunkDir, hvTotalChunks, hvIn, HV_MAX_CHUNKED_BYTES);
           else await saveRequestToFile(req, hvIn, HV_MAX_DIRECT_BYTES);
         }
         catch (e) { return jsonResponse(res, 400, { success: false, message: publicErr(e, isUrlMode ? 'Gagal mengambil video dari URL' : 'Gagal menerima video') }); }
@@ -5459,6 +5617,8 @@ const server = http.createServer(async (req, res) => {
         try { hvMeta = await hdVideoProbe(hvIn); }
         catch (e) { return jsonResponse(res, 500, { success: false, message: publicErr(e, 'Gagal membaca video') }); }
         if (!hvMeta.width || !hvMeta.height) return jsonResponse(res, 400, { success: false, message: 'File bukan video yang valid.' });
+        let hvInSize = 0; try { hvInSize = fs.statSync(hvIn).size; } catch (e) {}
+        if (hvChunkDir) { hvChunkCleanup(hvChunkDir); hvChunkDir = ''; }
         if (hvMeta.duration > HV_MAX_SECONDS + 0.5) return jsonResponse(res, 400, { success: false, message: 'Durasi video maksimal ' + HV_MAX_SECONDS + ' detik.' });
         if (hvMeta.width * hvMeta.height > HV_MAX_PIXELS) return jsonResponse(res, 400, { success: false, message: 'Resolusi video maksimal 1920x1080.' });
 
@@ -5468,7 +5628,7 @@ const server = http.createServer(async (req, res) => {
         catch (e) { return jsonResponse(res, e.statusCode || 500, { success: false, message: e.message }); }
 
         const hvStarted = Date.now();
-        try { await hdVideoEnhance(hvIn, hvOut, hvMeta.audio); }
+        try { await hdVideoEnhance(hvIn, hvOut, hvMeta); }
         catch (encErr) {
           console.error('[HD VIDEO] Gagal:', encErr && (encErr.stderr || encErr.message));
           hdVideoUnlink(hvOut);
@@ -5477,9 +5637,11 @@ const server = http.createServer(async (req, res) => {
           const ru = await getUserFromDb(hvUser);
           const rUsed = ru && ru.activatedEmails ? ru.activatedEmails.length : 0;
           const rTotal = ru ? Number(ru.baseQuota || BASE_QUOTA) + Number(ru.bonusQuota || 0) : hvTotal0;
-          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD Video gagal diproses. Limit Request dikembalikan.' : 'HD Video gagal diproses.', quotaInfo: { usedQuota: rUsed, totalQuota: rTotal } });
+          const hvFailMsg = encErr && encErr.hvTimeout ? 'Video terlalu berat sehingga waktu proses habis. Coba video yang lebih pendek atau resolusi lebih kecil.' : 'HD Video gagal diproses.';
+          return jsonResponse(res, 500, { success: false, refilled, message: refilled ? hvFailMsg + ' Limit Request dikembalikan.' : hvFailMsg, quotaInfo: { usedQuota: rUsed, totalQuota: rTotal } });
         }
 
+        hdVideoUnlink(hvIn);
         const hvOutStat = fs.statSync(hvOut);
         let hvOutMeta = {};
         try { hvOutMeta = await hdVideoProbe(hvOut); } catch (e) {}
@@ -5493,7 +5655,7 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(res, 200, {
           success: true, orderId: hvOrderId,
           url: '/api/hd-video/result/' + hvResTok,
-          before: { width: hvMeta.width, height: hvMeta.height, duration: hvMeta.duration, size: fs.existsSync(hvIn) ? fs.statSync(hvIn).size : 0 },
+          before: { width: hvMeta.width, height: hvMeta.height, duration: hvMeta.duration, size: hvInSize },
           after: { width: hvOutMeta.width || null, height: hvOutMeta.height || null, size: hvOutStat.size },
           seconds: Math.round((Date.now() - hvStarted) / 100) / 10,
           expiresInMinutes: Math.round(HV_RESULT_TTL_MS / 60000),
@@ -5502,6 +5664,7 @@ const server = http.createServer(async (req, res) => {
       } finally {
         hdVideoBusy--;
         hdVideoUnlink(hvIn);
+        if (hvChunkDir) hvChunkCleanup(hvChunkDir);
       }
 
     } else if (parsedUrl.pathname === '/sw.js' && req.method === 'GET') {
