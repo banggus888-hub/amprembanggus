@@ -1,10 +1,14 @@
 {
-  "name": "amprem-vercel-app",
+  "name": "am-premium-vercel",
   "version": "1.0.0",
-  "type": "cjs",
+  "private": true,
+  "main": "index(10).js",
+  "scripts": {
+    "start": "node index(10).js"
+  },
   "dependencies": {
-    "@xof/fetch": "^1.2.2",
-    "firebase": "^10.12.0",
+    "@xof/fetch": "latest",
+    "firebase": "latest",
     "ffmpeg-static": "^5.2.0"
   }
 }
