@@ -221,206 +221,6 @@ async function consumeFeatureQuota(username, featureId) {
 }
 
 
-// ====== FITUR MISI ======
-// Admin mengatur SATU misi aktif (settings/mission). User menyelesaikan misi lalu klaim kapan saja untuk dapat bonus request.
-// Jika admin mengganti / menghentikan misi, progres & hadiah yang belum diklaim otomatis hangus
-// (progres user disimpan dengan missionId; kalau id misi berubah, progres lama tidak dipakai lagi).
-//
-// Jenis misi (dideteksi otomatis oleh sistem sesuai pengaturan admin):
-//   stay        : diam / berada di web selama N detik (dihitung server dari ping, hanya saat tab terlihat)
-//   stay_view   : diam di menu tertentu selama N detik (ping membawa nama menu yang sedang dibuka)
-//   use_feature : memakai fitur tertentu N kali (dicatat server saat fitur BERHASIL dipakai)
-//   chat        : mengirim N pesan di chat global (dicatat server saat pesan terkirim)
-//   invite      : mengundang N teman (dicatat server saat ada user baru memakai kode referral milik user ini,
-//                 hanya undangan SETELAH misi diterbitkan yang dihitung)
-const MISSION_TYPES = ['stay', 'stay_view', 'use_feature', 'chat', 'invite'];
-const MISSION_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'nglSpam'];
-const MISSION_VIEWS = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'nglSpam', 'chat', 'vipshop', 'orders', 'announcement', 'profile', 'request', 'contact'];
-const MISSION_MAX_GAP_MS = 30 * 1000;   // selisih antar ping yang masih dihitung (klien ping tiap 10 detik)
-const MISSION_CACHE_MS = 5 * 1000;
-let missionCache = { at: 0, value: null };
-const missionUserQueue = new Map();
-
-function missionSafeUser(u) {
-  const s = String(u || '').toLowerCase().trim();
-  return (!s || /[.#$\[\]\/\s]/.test(s)) ? '' : s;
-}
-function missionIsLive(m) { return !!(m && m.active && m.id); }
-function missionIsTimed(m) { return !!m && (m.type === 'stay' || m.type === 'stay_view'); }
-
-async function getMissionFromDb(force) {
-  const now = Date.now();
-  if (!force && now - missionCache.at < MISSION_CACHE_MS) return missionCache.value;
-  const snap = await get(child(ref(db), 'settings/mission'));
-  const val = snap.exists() ? snap.val() : null;
-  missionCache = { at: now, value: val };
-  return val;
-}
-async function saveMissionToDb(m) {
-  await set(ref(db, 'settings/mission'), m);
-  missionCache = { at: Date.now(), value: m };
-}
-async function getMissionStatsFromDb(id) {
-  if (!id) return { completed: 0, claimed: 0 };
-  try {
-    const snap = await get(child(ref(db), 'settings/missionStats/' + id));
-    const v = snap.exists() ? snap.val() : {};
-    return { completed: Number(v.completed || 0), claimed: Number(v.claimed || 0) };
-  } catch (e) { return { completed: 0, claimed: 0 }; }
-}
-async function missionBumpStat(id, field) {
-  try { await update(ref(db, 'settings/missionStats/' + id), { [field]: increment(1) }); } catch (e) {}
-}
-
-// Progres user untuk misi yang sedang aktif. Kalau missionId beda (misi sudah diganti) -> progres lama hangus.
-async function getMissionProgress(username, m) {
-  const snap = await get(child(ref(db), 'missionProgress/' + username));
-  const p = snap.exists() ? snap.val() : null;
-  if (p && p.missionId === m.id) return p;
-  return { missionId: m.id, progress: 0, completed: false, claimed: false, lastBeat: 0, startedAt: Date.now() };
-}
-async function saveMissionProgress(username, p) { await set(ref(db, 'missionProgress/' + username), p); }
-
-function missionPublicState(m, p) {
-  if (!missionIsLive(m)) return { active: false };
-  const target = Number(m.target) || 1;
-  return {
-    active: true,
-    mission: { id: m.id, title: m.title || '', type: m.type, target, feature: m.feature || '', view: m.view || '', rewardRequests: Number(m.rewardRequests) || 10, createdAt: m.createdAt || 0 },
-    progress: Math.min(target, Number(p.progress) || 0),
-    completed: !!p.completed,
-    claimed: !!p.claimed
-  };
-}
-function missionApply(m, p, amount) {
-  if (p.completed) return false;
-  const target = Number(m.target) || 1;
-  p.progress = Math.min(target, Math.round((Number(p.progress || 0) + amount) * 10) / 10);
-  if (p.progress >= target) { p.progress = target; p.completed = true; p.completedAt = Date.now(); return true; }
-  return false;
-}
-// Semua operasi misi per-user dijalankan berurutan agar progres tidak saling menimpa.
-function missionRunExclusive(username, fn) {
-  const prev = missionUserQueue.get(username) || Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  missionUserQueue.set(username, next);
-  next.then(() => {}, () => {}).then(() => { if (missionUserQueue.get(username) === next) missionUserQueue.delete(username); });
-  return next;
-}
-
-async function missionGetState(username) {
-  return missionRunExclusive(username, async () => {
-    const m = await getMissionFromDb();
-    if (!missionIsLive(m)) return { active: false };
-    const p = await getMissionProgress(username, m);
-    const st = missionPublicState(m, p);
-    if (m.type === 'invite') {
-      try { st.referralCode = (await ensureUserReferralCode(username)) || ''; } catch (e) { st.referralCode = ''; }
-    }
-    return st;
-  });
-}
-
-// Deteksi misi "diam" (stay / stay_view): waktu dihitung SERVER dari selisih antar ping, bukan dari klaim klien.
-async function missionPing(username, view, visible) {
-  return missionRunExclusive(username, async () => {
-    const m = await getMissionFromDb();
-    if (!missionIsLive(m)) return { active: false };
-    const p = await getMissionProgress(username, m);
-    if (!missionIsTimed(m) || p.completed) return missionPublicState(m, p);
-    const now = Date.now();
-    const counting = !!visible && (m.type === 'stay' || String(view || '') === m.view);
-    let justDone = false;
-    if (counting) {
-      const gap = p.lastBeat ? now - p.lastBeat : 0;
-      if (gap > 0 && gap <= MISSION_MAX_GAP_MS) justDone = missionApply(m, p, gap / 1000);
-      p.lastBeat = now;
-    } else {
-      p.lastBeat = 0; // tab disembunyikan / pindah menu: hitungan terputus
-    }
-    await saveMissionProgress(username, p);
-    if (justDone) missionBumpStat(m.id, 'completed');
-    const st = missionPublicState(m, p);
-    st.justCompleted = justDone;
-    return st;
-  });
-}
-
-// Deteksi misi berbasis aksi (use_feature / chat): dipanggil dari endpoint fitur setelah aksi BERHASIL.
-async function missionTrack(username, kind, key) {
-  const user = missionSafeUser(username);
-  if (!user) return;
-  return missionRunExclusive(user, async () => {
-    const m = await getMissionFromDb();
-    if (!missionIsLive(m)) return;
-    if (kind === 'feature') { if (m.type !== 'use_feature' || m.feature !== key) return; }
-    else if (kind === 'chat') { if (m.type !== 'chat') return; }
-    else if (kind === 'invite') { if (m.type !== 'invite') return; }
-    else return;
-    const p = await getMissionProgress(user, m);
-    if (p.completed) return;
-    const done = missionApply(m, p, 1);
-    await saveMissionProgress(user, p);
-    if (done) missionBumpStat(m.id, 'completed');
-  });
-}
-function missionTrackSafe(username, kind, key) {
-  try { missionTrack(username, kind, key).catch(e => console.error('[MISI] track gagal:', e && e.message)); } catch (e) {}
-}
-
-// Klaim hadiah: hanya jika misi masih aktif (id sama), sudah selesai, dan belum pernah diklaim.
-async function missionClaim(username) {
-  return missionRunExclusive(username, async () => {
-    const m = await getMissionFromDb(true);
-    if (!missionIsLive(m)) return { ok: false, status: 400, message: 'Misi sudah berakhir atau diganti admin. Progres yang belum diklaim hangus.' };
-    const p = await getMissionProgress(username, m);
-    if (p.claimed) return { ok: false, status: 400, message: 'Hadiah misi ini sudah kamu klaim.' };
-    if (!p.completed) return { ok: false, status: 400, message: 'Misi belum selesai.' };
-    const userObj = await getUserFromDb(username);
-    if (!userObj) return { ok: false, status: 403, message: 'User tidak valid!' };
-    const rewardUnits = Math.max(1, Math.ceil(Number(m.rewardRequests || 10) / 10));
-    const now = Date.now();
-    p.claimed = true;
-    p.claimedAt = now;
-    await saveMissionProgress(username, p);   // tandai diklaim dulu supaya tidak bisa dobel
-    try {
-      userObj.bonusQuota = Number(userObj.bonusQuota || 0) + rewardUnits;
-      userObj.bonusGrantedAt = now;
-      userObj.lastBonusActivity = now;
-      await saveUserToDb(username, userObj);
-    } catch (e) {
-      p.claimed = false; delete p.claimedAt;
-      try { await saveMissionProgress(username, p); } catch (e2) {}
-      throw e;
-    }
-    missionBumpStat(m.id, 'claimed');
-    return { ok: true, rewardRequests: rewardUnits * 10, userObj };
-  });
-}
-
-function missionBuildFromAdmin(payload, adminName) {
-  const type = String(payload.type || '');
-  if (!MISSION_TYPES.includes(type)) return { error: 'Jenis misi tidak valid.' };
-  const target = Math.floor(Number(payload.target));
-  if (!isFinite(target) || target < 1) return { error: 'Target misi tidak valid.' };
-  if (type === 'stay' || type === 'stay_view') {
-    if (target < 10 || target > 86400) return { error: 'Durasi minimal 10 detik dan maksimal 24 jam.' };
-  } else if (target > 1000) return { error: 'Target maksimal 1000.' };
-  let feature = '', view = '';
-  if (type === 'use_feature') {
-    feature = MISSION_FEATURES.find(f => f.toLowerCase() === String(payload.feature || '').toLowerCase()) || '';
-    if (!feature) return { error: 'Pilih fitur untuk misi ini.' };
-  }
-  if (type === 'stay_view') {
-    view = MISSION_VIEWS.find(v => v === String(payload.view || '')) || '';
-    if (!view) return { error: 'Pilih menu untuk misi ini.' };
-  }
-  const reward = Math.floor(Number(payload.rewardRequests));
-  if (!isFinite(reward) || reward < 10 || reward % 10 !== 0 || reward > 100000) return { error: 'Hadiah minimal 10 request dan kelipatan 10!' };
-  const title = String(payload.title || '').trim().substring(0, 80);
-  return { mission: { id: 'ms_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex'), title, type, target, feature, view, rewardRequests: reward, active: true, createdAt: Date.now(), createdBy: String(adminName || '') } };
-}
-
 // ====== KONFIGURASI CHAT GLOBAL ======
 // Pesan chat TIDAK dihapus otomatis. Batas di bawah hanya membatasi jumlah pesan terbaru yang dikirim ke browser (data di database tetap utuh).
 const CHAT_MAX_RETURN = 1000;
@@ -2314,7 +2114,6 @@ const htmlTemplate = `<!DOCTYPE html>
     <button onclick="switchView('nglSpam')" data-nav="nglSpam" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 8h8M8 11h5"/></svg>NGL Spam<span class="badge badge-info" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
     <div class="nav-section-label">Akun</div>
-    <button onclick="switchView('mission')" data-nav="mission" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>Misi<span id="nav-mission-badge" class="badge badge-ok hide" style="margin-left:auto; font-size:9px; padding:1px 6px;">KLAIM</span></button>
     <button onclick="switchView('vipshop')" data-nav="vipshop" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14"/></svg>Beli VIP<span class="badge badge-warn" style="margin-left:auto; font-size:9px; padding:1px 6px;">HOT</span></button>
     <button onclick="switchView('chat')" data-nav="chat" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Chat Global<span id="chat-unread-badge" class="badge badge-err hide" style="margin-left:auto; font-size:9px; padding:1px 6px;">0</span></button>
     <button onclick="switchView('profile')" data-nav="profile" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>Profil Akun</button>
@@ -2953,56 +2752,6 @@ const htmlTemplate = `<!DOCTYPE html>
         </div>
       </div>
       <div>
-        <div class="section-head" style="color:var(--ok);">Atur Misi</div>
-        <div id="admin-mission-current" style="font-size:11px; color:var(--text-2); padding:7px 9px; background:var(--bg-0); border:1px solid var(--line); border-radius:6px; margin-bottom:8px; line-height:1.5;">Memuat...</div>
-        <input type="text" id="msn-title" placeholder="Judul misi (opsional)" class="inp" style="margin-bottom:7px;" maxlength="80">
-        <select id="msn-type" class="inp" style="margin-bottom:7px;" onchange="onMissionTypeChange()">
-          <option value="stay">Diam di web (durasi)</option>
-          <option value="stay_view">Diam di menu tertentu (durasi)</option>
-          <option value="use_feature">Pakai fitur (jumlah kali)</option>
-          <option value="chat">Kirim pesan chat (jumlah)</option>
-          <option value="invite">Undang teman via referral (jumlah)</option>
-        </select>
-        <div id="msn-feature-row" class="hide" style="margin-bottom:7px;">
-          <select id="msn-feature" class="inp">
-            <option value="generator">Generator AM</option>
-            <option value="hdfoto">HD Foto</option>
-            <option value="hdvideo">HD Video</option>
-            <option value="capcutPro">CapCut Pro</option>
-            <option value="nglSpam">NGL Spam</option>
-          </select>
-        </div>
-        <div id="msn-view-row" class="hide" style="margin-bottom:7px;">
-          <select id="msn-view" class="inp">
-            <option value="generator">Generator AM</option>
-            <option value="hdfoto">HD Foto</option>
-            <option value="hdvideo">HD Video</option>
-            <option value="capcutpro">CapCut Pro</option>
-            <option value="nglSpam">NGL Spam</option>
-            <option value="chat">Chat</option>
-            <option value="vipshop">Toko VIP</option>
-            <option value="orders">Riwayat Order</option>
-            <option value="announcement">Pengumuman</option>
-            <option value="profile">Profil</option>
-            <option value="request">Request Fitur</option>
-            <option value="contact">Kontak</option>
-          </select>
-        </div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-bottom:7px;">
-          <input type="number" id="msn-target" placeholder="Durasi" class="inp" min="1" value="1">
-          <select id="msn-unit" class="inp">
-            <option value="60">Menit</option>
-            <option value="1">Detik</option>
-          </select>
-        </div>
-        <input type="number" id="msn-reward" placeholder="Hadiah (request, kelipatan 10)" class="inp" min="10" step="10" style="margin-bottom:7px;">
-        <div style="display:grid; grid-template-columns:2fr 1fr; gap:7px;">
-          <button onclick="handleSaveMission()" class="btn btn-sm">Terbitkan Misi</button>
-          <button onclick="handleStopMission()" class="btn btn-ghost btn-sm">Hentikan</button>
-        </div>
-        <p style="font-size:10px; color:var(--text-2); margin-top:6px; line-height:1.4;">Mengganti atau menghentikan misi membuat hadiah yang belum diklaim user otomatis hangus.</p>
-      </div>
-      <div>
         <div class="section-head" style="color:var(--warn);">Generate Redeem</div>
         <input type="text" id="gen-code" placeholder="NAMA-KODE" class="inp mono" style="margin-bottom:7px; text-transform:uppercase; font-weight:700;">
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-bottom:7px;">
@@ -3037,19 +2786,6 @@ const htmlTemplate = `<!DOCTYPE html>
         <div id="admin-feature-requests-list" style="display:flex; flex-direction:column; gap:7px; max-height:250px; overflow-y:auto; font-size:11px;">
           <p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Memuat...</p>
         </div>
-      </div>
-    </div>
-
-    <div id="section-mission" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
-      <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
-        <div class="section-head" style="margin:0; color:var(--ok);">Misi</div>
-        <div style="display:flex; gap:6px;">
-          <button onclick="loadMission(true)" class="btn btn-ghost btn-xs">Refresh</button>
-          <button onclick="switchView('generator')" class="btn btn-ghost btn-xs">&larr; Kembali</button>
-        </div>
-      </div>
-      <div id="mission-body">
-        <p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Memuat...</p>
       </div>
     </div>
 
@@ -3441,13 +3177,11 @@ function startOnlineTracking() {
   if (onlineHeartbeatInterval) clearInterval(onlineHeartbeatInterval);
   if (onlinePollInterval) clearInterval(onlinePollInterval);
   sendOnlineHeartbeat();
-  startMissionLoop();
   onlineHeartbeatInterval = setInterval(() => { if (isPageVisible && loggedInUsername) sendOnlineHeartbeat(); }, 20000);
   onlinePollInterval = setInterval(() => { if (isPageVisible) fetchOnlineCount(); }, CACHE_DURATION.onlineUsers);
 }
 
 function stopOnlineTracking() {
-  stopMissionLoop();
   if (onlineHeartbeatInterval) { clearInterval(onlineHeartbeatInterval); onlineHeartbeatInterval = null; }
   if (onlinePollInterval) { clearInterval(onlinePollInterval); onlinePollInterval = null; }
 }
@@ -3475,7 +3209,7 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-mission','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
@@ -3488,14 +3222,13 @@ function switchView(viewName) {
   }
   else if (viewName === 'profile') { document.getElementById('section-profile').classList.remove('hide'); loadVerifiedEmails(); }
   else if (viewName === 'announcement') { document.getElementById('section-announcement').classList.remove('hide'); loadUserAnnouncements(); }
-  else if (viewName === 'mission') { document.getElementById('section-mission').classList.remove('hide'); loadMission(true); }
   else if (viewName === 'contact') { document.getElementById('section-contact').classList.remove('hide'); }
   else if (viewName === 'request') { document.getElementById('section-request').classList.remove('hide'); loadUserFeatureRequests(); }
   else if (viewName === 'chat') { document.getElementById('section-chat').classList.remove('hide'); loadGlobalChat(true); unreadChatCount = 0; updateChatBadge(); }
   else if (viewName === 'admin') {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
     document.getElementById('section-admin').classList.remove('hide');
-    loadAdminMission(); loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders(); loadAdminFeatureAccess();
+    loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders(); loadAdminFeatureAccess();
   }
   else if (viewName === 'analytics') {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
@@ -5868,289 +5601,6 @@ async function deleteAnnouncement(id) {
   } catch(e) {}
 }
 
-// ====== MISI (sisi klien) ======
-var missionData = null;
-var missionSyncAt = 0;
-var missionSyncCounting = false;
-var missionPingTimer = null;
-var missionTickTimer = null;
-var missionDoneAsked = false;
-var missionLoopCount = 0;
-var MISSION_VIEW_NAMES = { generator:'Generator AM', hdfoto:'HD Foto', hdvideo:'HD Video', capcutpro:'CapCut Pro', nglSpam:'NGL Spam', chat:'Chat', vipshop:'Toko VIP', orders:'Riwayat Order', announcement:'Pengumuman', profile:'Profil', request:'Request Fitur', contact:'Kontak' };
-var MISSION_FEATURE_NAMES = { generator:'Generator AM', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', nglSpam:'NGL Spam' };
-
-function missionToken() { return localStorage.getItem('authToken') || ''; }
-function missionIsTimed(m) { return !!m && (m.type === 'stay' || m.type === 'stay_view'); }
-function missionPad(n) { return (n < 10 ? '0' : '') + n; }
-function missionFmtClock(sec) {
-  sec = Math.max(0, Math.floor(Number(sec) || 0));
-  return missionPad(Math.floor(sec / 60)) + ':' + missionPad(sec % 60);
-}
-function missionFmtDur(sec) {
-  sec = Number(sec) || 0;
-  if (sec >= 60 && sec % 60 === 0) return (sec / 60) + ' menit';
-  if (sec >= 60) return Math.floor(sec / 60) + ' menit ' + (sec % 60) + ' detik';
-  return sec + ' detik';
-}
-function missionDescribe(m) {
-  if (!m) return '';
-  if (m.type === 'stay') return 'Diam di web selama ' + missionFmtDur(m.target);
-  if (m.type === 'stay_view') return 'Diam di menu ' + (MISSION_VIEW_NAMES[m.view] || m.view) + ' selama ' + missionFmtDur(m.target);
-  if (m.type === 'use_feature') return 'Gunakan fitur ' + (MISSION_FEATURE_NAMES[m.feature] || m.feature) + ' sebanyak ' + m.target + ' kali';
-  if (m.type === 'chat') return 'Kirim ' + m.target + ' pesan di chat global';
-  if (m.type === 'invite') return 'Undang ' + m.target + ' teman memakai kode referral kamu';
-  return '';
-}
-function missionCounting(m) {
-  if (!m || document.hidden || !loggedInUsername) return false;
-  return m.type === 'stay' || currentView === m.view;
-}
-function missionLiveProgress() {
-  var d = missionData;
-  if (!d || !d.active) return 0;
-  var target = Number(d.mission.target) || 1;
-  var base = Number(d.progress) || 0;
-  if (!d.completed && missionIsTimed(d.mission) && missionSyncCounting && missionSyncAt && missionCounting(d.mission)) {
-    base += (Date.now() - missionSyncAt) / 1000;
-  }
-  return Math.min(target, base);
-}
-function missionProgressText(d, prog) {
-  var target = Number(d.mission.target) || 1;
-  if (missionIsTimed(d.mission)) return missionFmtClock(prog) + ' / ' + missionFmtClock(target);
-  return Math.floor(prog) + ' / ' + target;
-}
-
-function renderMissionCard() {
-  var body = document.getElementById('mission-body');
-  if (!body) return;
-  var d = missionData;
-  if (!d || !d.active) {
-    body.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:8px; font-style:italic;">Belum ada misi aktif.</p>';
-    return;
-  }
-  var m = d.mission;
-  var target = Number(m.target) || 1;
-  var prog = missionLiveProgress();
-  var pct = Math.min(100, Math.round(prog / target * 100));
-  var title = m.title ? '<div style="font-weight:700; font-size:13px; margin-bottom:2px;">' + escapeHtml(m.title) + '</div>' : '';
-  var action;
-  if (d.claimed) action = '<span class="badge badge-ok">Sudah diklaim</span>';
-  else if (d.completed) action = '<button onclick="handleClaimMission()" class="btn btn-ok btn-sm">Klaim +' + m.rewardRequests + ' request</button>';
-  else action = '<span style="font-size:10px; color:var(--text-2);">Sedang berjalan</span>';
-  var hint = '';
-  if (!d.completed && missionIsTimed(m) && !missionCounting(m)) {
-    hint = m.type === 'stay_view'
-      ? '<div style="font-size:10.5px; color:var(--warn); margin-top:6px;">Buka menu ' + escapeHtml(MISSION_VIEW_NAMES[m.view] || m.view) + ' agar waktu berjalan.</div>'
-      : '<div style="font-size:10.5px; color:var(--warn); margin-top:6px;">Tetap buka tab ini agar waktu berjalan.</div>';
-  }
-  if (!d.completed && m.type === 'stay') {
-    hint = hint || '<div style="font-size:10.5px; color:var(--text-2); margin-top:6px;">Waktu berjalan selama tab ini terbuka.</div>';
-  }
-  var extra = '';
-  if (m.type === 'invite' && !d.completed && !d.claimed) {
-    extra = '<div style="margin-top:10px; padding:9px; background:var(--bg-0); border:1px solid var(--line); border-radius:8px;">'
-      + '<div style="font-size:10.5px; color:var(--text-2); margin-bottom:6px;">Kode referral kamu. Bagikan ke teman, lalu minta mereka memasukkannya di menu Profil.</div>'
-      + '<div style="display:flex; gap:7px; align-items:center;"><div id="mission-referral-code" class="link-line mono" style="flex:1; font-weight:800;">' + escapeHtml(d.referralCode || 'Memuat...') + '</div>'
-      + '<button onclick="copyMissionReferral()" class="btn btn-ghost btn-xs">Salin</button></div></div>';
-  }
-  body.innerHTML = title
-    + '<div style="font-size:12px; color:var(--text-1); margin-bottom:8px;">' + escapeHtml(missionDescribe(m)) + '</div>'
-    + '<div style="height:7px; background:var(--bg-0); border:1px solid var(--line); border-radius:99px; overflow:hidden;"><div id="mission-progress-fill" style="height:100%; width:' + pct + '%; background:var(--ok); transition:width .4s;"></div></div>'
-    + '<div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px; gap:8px;">'
-    + '<div><div id="mission-progress-text" class="mono" style="font-size:11px; color:var(--text-1);">' + missionProgressText(d, prog) + '</div>'
-    + '<div style="font-size:10.5px; color:var(--info);">Hadiah: ' + m.rewardRequests + ' request</div></div>'
-    + action + '</div>' + hint + extra
-    + '<div style="font-size:10px; color:var(--text-2); margin-top:8px;">Jika admin mengganti misi sebelum kamu klaim, hadiah otomatis hangus.</div>';
-}
-
-function copyMissionReferral() {
-  var el = document.getElementById('mission-referral-code');
-  var code = el ? el.textContent : '';
-  if (!code || code === 'Memuat...') return;
-  navigator.clipboard.writeText(code).then(function() { showToast('Kode referral disalin!', 'success'); }).catch(function() { showToast('Gagal menyalin', 'error'); });
-}
-
-function updateMissionBadge() {
-  var b = document.getElementById('nav-mission-badge');
-  if (!b) return;
-  var d = missionData;
-  b.classList.toggle('hide', !(d && d.active && d.completed && !d.claimed));
-}
-
-function applyMissionState(data, counting) {
-  var prev = missionData;
-  var prevId = prev && prev.active ? prev.mission.id : '';
-  var newId = data && data.active ? data.mission.id : '';
-  if (prev && prev.active && prev.completed && !prev.claimed && prevId !== newId) {
-    showToast('Misi sebelumnya diganti admin. Hadiah yang belum diklaim hangus.', 'error', 5000);
-  }
-  missionData = data;
-  missionSyncAt = Date.now();
-  missionSyncCounting = !!counting;
-  missionDoneAsked = false;
-  if (data && data.justCompleted) showToast('Misi selesai! Klaim hadiahmu di halaman utama.', 'success', 5000);
-  renderMissionCard();
-  updateMissionBadge();
-}
-
-async function loadMission(force) {
-  if (!loggedInUsername) return;
-  try {
-    var res = await fetch('/api/mission/current?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(missionToken()));
-    var data = await res.json();
-    if (data && data.success) applyMissionState(data, false);
-  } catch (e) {}
-}
-
-async function sendMissionPing() {
-  if (!loggedInUsername) return;
-  try {
-    var res = await fetch('/api/mission/ping', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: loggedInUsername, token: missionToken(), view: currentView, visible: !document.hidden })
-    });
-    var data = await res.json();
-    if (data && data.success) applyMissionState(data, !!data.active && missionCounting(data.mission));
-  } catch (e) {}
-}
-
-function tickMissionUi() {
-  var d = missionData;
-  if (!d || !d.active) return;
-  var fill = document.getElementById('mission-progress-fill');
-  var txt = document.getElementById('mission-progress-text');
-  if (!fill || !txt) return;
-  var target = Number(d.mission.target) || 1;
-  var prog = missionLiveProgress();
-  fill.style.width = Math.min(100, Math.round(prog / target * 100)) + '%';
-  txt.textContent = missionProgressText(d, prog);
-  if (!d.completed && missionIsTimed(d.mission) && prog >= target && !missionDoneAsked) {
-    missionDoneAsked = true;
-    sendMissionPing();
-  }
-}
-
-function startMissionLoop() {
-  stopMissionLoop();
-  loadMission(true);
-  missionLoopCount = 0;
-  missionPingTimer = setInterval(function() {
-    if (!loggedInUsername || document.hidden) return;
-    missionLoopCount++;
-    var d = missionData;
-    if (d && d.active && !d.completed && missionIsTimed(d.mission)) sendMissionPing();
-    else if (missionLoopCount % 3 === 0 || currentView === 'mission') loadMission();
-  }, 10000);
-  missionTickTimer = setInterval(tickMissionUi, 1000);
-}
-
-function stopMissionLoop() {
-  if (missionPingTimer) { clearInterval(missionPingTimer); missionPingTimer = null; }
-  if (missionTickTimer) { clearInterval(missionTickTimer); missionTickTimer = null; }
-  missionData = null;
-  renderMissionCard();
-  updateMissionBadge();
-}
-
-document.addEventListener('visibilitychange', function() {
-  if (document.hidden || !loggedInUsername || !missionPingTimer) return;
-  var d = missionData;
-  if (d && d.active && !d.completed && missionIsTimed(d.mission)) sendMissionPing();
-  else loadMission();
-});
-
-async function handleClaimMission() {
-  if (!loggedInUsername) return showToast('Harus login!', 'error');
-  try {
-    var res = await fetch('/api/mission/claim', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: loggedInUsername, token: missionToken() })
-    });
-    var data = await res.json();
-    if (data.success) {
-      showToast(data.message, 'success');
-      if (data.state) applyMissionState(data.state, false);
-      loadVerifiedEmails(true);
-    } else {
-      showToast(data.message || 'Gagal klaim', 'error');
-      loadMission(true);
-    }
-  } catch (e) { showToast('Gagal klaim misi', 'error'); }
-}
-
-// ----- Admin -----
-function onMissionTypeChange() {
-  var t = document.getElementById('msn-type').value;
-  var timed = (t === 'stay' || t === 'stay_view');
-  document.getElementById('msn-feature-row').classList.toggle('hide', t !== 'use_feature');
-  document.getElementById('msn-view-row').classList.toggle('hide', t !== 'stay_view');
-  document.getElementById('msn-unit').classList.toggle('hide', !timed);
-  var tg = document.getElementById('msn-target');
-  tg.placeholder = timed ? 'Durasi' : (t === 'chat' ? 'Jumlah pesan' : (t === 'invite' ? 'Jumlah teman' : 'Jumlah pemakaian'));
-}
-
-async function loadAdminMission() {
-  if (!isAdminUser) return;
-  var box = document.getElementById('admin-mission-current');
-  if (!box) return;
-  try {
-    var res = await fetch('/api/admin/mission?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(missionToken()));
-    var data = await res.json();
-    if (!data.success) { box.textContent = data.message || 'Gagal memuat'; return; }
-    var m = data.mission;
-    if (!m || !m.active) { box.textContent = 'Tidak ada misi aktif.'; return; }
-    var st = data.stats || {};
-    box.innerHTML = '<b style="color:var(--ok);">Aktif:</b> ' + escapeHtml(m.title || missionDescribe(m))
-      + '<br>' + escapeHtml(missionDescribe(m)) + ' | Hadiah ' + m.rewardRequests + ' request'
-      + '<br>Selesai: ' + (st.completed || 0) + ' user | Diklaim: ' + (st.claimed || 0) + ' user';
-  } catch (e) { box.textContent = 'Gagal memuat'; }
-}
-
-async function handleSaveMission() {
-  if (!isAdminUser) return;
-  var type = document.getElementById('msn-type').value;
-  var timed = (type === 'stay' || type === 'stay_view');
-  var raw = parseFloat(document.getElementById('msn-target').value);
-  var target = timed ? Math.round(raw * parseInt(document.getElementById('msn-unit').value)) : Math.floor(raw);
-  var reward = parseInt(document.getElementById('msn-reward').value);
-  if (isNaN(target) || target < 1) return showToast('Isi target dengan benar!', 'error');
-  if (isNaN(reward) || reward < 10 || reward % 10 !== 0) return showToast('Hadiah minimal 10 request dan kelipatan 10!', 'error');
-  if (!confirm('Terbitkan misi baru? Hadiah misi lama yang belum diklaim user akan hangus.')) return;
-  try {
-    var res = await fetch('/api/admin/mission/save', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: loggedInUsername, token: missionToken(),
-        title: document.getElementById('msn-title').value.trim(),
-        type: type, target: target, rewardRequests: reward,
-        feature: document.getElementById('msn-feature').value,
-        view: document.getElementById('msn-view').value
-      })
-    });
-    var data = await res.json();
-    if (data.success) {
-      showToast(data.message, 'success');
-      document.getElementById('msn-title').value = '';
-      loadAdminMission(); loadMission(true);
-    } else showToast(data.message || 'Gagal', 'error');
-  } catch (e) { showToast('Gagal menerbitkan misi', 'error'); }
-}
-
-async function handleStopMission() {
-  if (!isAdminUser) return;
-  if (!confirm('Hentikan misi aktif? Hadiah yang belum diklaim user akan hangus.')) return;
-  try {
-    var res = await fetch('/api/admin/mission/stop', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: loggedInUsername, token: missionToken() })
-    });
-    var data = await res.json();
-    if (data.success) { showToast(data.message, 'success'); loadAdminMission(); loadMission(true); }
-    else showToast(data.message || 'Gagal', 'error');
-  } catch (e) { showToast('Gagal menghentikan misi', 'error'); }
-}
-
 async function handleCreateRedeem() {
   if (!isAdminUser) return;
   const code = document.getElementById('gen-code').value.trim().toUpperCase();
@@ -6460,7 +5910,6 @@ const server = http.createServer(async (req, res) => {
         }
 
         hdVideoUnlink(hvIn);
-        missionTrackSafe(hvUser, 'feature', 'hdvideo');
         const hvOutStat = fs.statSync(hvOut);
         let hvOutMeta = {};
         try { hvOutMeta = await hdVideoProbe(hvOut); } catch (e) {}
@@ -6721,7 +6170,6 @@ const server = http.createServer(async (req, res) => {
         const referral = String(parsedUrl.searchParams.get('referral') || 'referral').trim() || 'referral';
         const apiUrl = CAPCUT_API_URL + '?referral=' + encodeURIComponent(referral) + '&apikey=' + encodeURIComponent(CAPCUT_API_KEY);
         await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
-        missionTrackSafe(username, 'feature', 'capcutPro');
         try { const oid = generateOrderId('CC'); await saveOrderToDb(oid, { orderId: oid, username, type: 'capcut', detail: 'CapCut Pro • referral ' + referral, result: 'CapCut Pro berhasil diproses', timestamp: Date.now(), quotaEntry: quota.quotaEntry }); } catch (e) {}
         const u = await getUserFromDb(username);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
@@ -6750,7 +6198,6 @@ const server = http.createServer(async (req, res) => {
       try {
         const apiUrl = NGL_API_URL + '?username=' + encodeURIComponent(targetUsername) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count) + '&apikey=' + encodeURIComponent(NGL_API_KEY);
         await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
-        missionTrackSafe(requester, 'feature', 'nglSpam');
         try { const oid = generateOrderId('NG'); await saveOrderToDb(oid, { orderId: oid, username: requester, type: 'ngl', detail: 'NGL Spam • @' + targetUsername + ' • ' + count + ' pesan', result: 'NGL Spam berhasil diproses', timestamp: Date.now(), quotaEntry: quota.quotaEntry }); } catch (e) {}
         const u = await getUserFromDb(requester);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
@@ -6830,7 +6277,6 @@ const server = http.createServer(async (req, res) => {
         return jsonResponse(res, 500, { success: false, refilled, message: refilled ? 'HD gagal: ' + errMsg + '. Limit Request dikembalikan.' : 'HD gagal: ' + errMsg, quotaInfo: { usedQuota: refreshedUsed, bonusQuota: userObj.bonusQuota || 0, totalQuota, isAdmin: userObj.isAdmin, isVip: isVipActive } });
       }
 
-      missionTrackSafe(cleanUser, 'feature', 'hdfoto');
       const orderId = generateOrderId('HD');
       await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'hd', detail: 'HD Foto • ' + Math.round(imgBuffer.length / 1024) + 'KB → ' + Math.round(upResult.buffer.length / 1024) + 'KB', result: 'Upscale berhasil', timestamp: now, quotaEntry });
       const afterDataUrl = 'data:' + upResult.contentType + ';base64,' + upResult.buffer.toString('base64');
@@ -7154,7 +6600,6 @@ const server = http.createServer(async (req, res) => {
       const msgId = 'msg_' + now + '_' + Math.random().toString(36).substring(2, 8);
       await saveGlobalChatMessageToDb(msgId, { username: cleanUser, message: trimmedMsg, timestamp: now, isAdmin: !!userObj.isAdmin, isVip: !!isVipActive, avatar: userObj.avatar || '' });
       pushInBackground({ title: '' + cleanUser, body: trimmedMsg.substring(0, 160), tag: 'chat-' + msgId, type: 'chat', url: '/' }, { category: 'chat', excludeUsers: [cleanUser] });
-      missionTrackSafe(cleanUser, 'chat');
       jsonResponse(res, 200, { success: true, message: 'Pesan terkirim!' });
 
     } else if (parsedUrl.pathname === '/api/chat/delete' && req.method === 'POST') {
@@ -7414,7 +6859,6 @@ const server = http.createServer(async (req, res) => {
       ownerObj.lastBonusActivity = Date.now();
       ownerObj.bonusGrantedAt = ownerObj.bonusGrantedAt || Date.now();
       await saveUserToDb(owner, ownerObj);
-      missionTrackSafe(owner, 'invite');
       jsonResponse(res, 200, { success: true, message: 'Referral berhasil! Kamu mendapatkan 10 request dan temanmu mendapatkan 30 request.', usedQuota: userObj.activatedEmails ? userObj.activatedEmails.length : 0, bonusQuota: userObj.bonusQuota || 0, totalQuota: (userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0), referralUsed: true });
 
     } else if (parsedUrl.pathname === '/api/user/username' && req.method === 'PUT') {
@@ -7539,60 +6983,6 @@ const server = http.createServer(async (req, res) => {
       if (!userObj || !userObj.isAdmin) return jsonResponse(res, 403, { success: false });
       await removeRedeemFromDb(code);
       jsonResponse(res, 200, { success: true });
-
-    } else if (parsedUrl.pathname === '/api/mission/current' && req.method === 'GET') {
-      const mUser = missionSafeUser(parsedUrl.searchParams.get('username'));
-      if (!mUser || !(await validateSessionToken(mUser, parsedUrl.searchParams.get('token') || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid. Silakan login ulang.' });
-      jsonResponse(res, 200, Object.assign({ success: true }, await missionGetState(mUser)));
-
-    } else if (parsedUrl.pathname === '/api/mission/ping' && req.method === 'POST') {
-      const mp = JSON.parse((await readBody(req)) || '{}');
-      const mUser = missionSafeUser(mp.username);
-      if (!mUser || !(await validateSessionToken(mUser, mp.token || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid. Silakan login ulang.' });
-      jsonResponse(res, 200, Object.assign({ success: true }, await missionPing(mUser, mp.view, mp.visible !== false)));
-
-    } else if (parsedUrl.pathname === '/api/mission/claim' && req.method === 'POST') {
-      const mp = JSON.parse((await readBody(req)) || '{}');
-      const mUser = missionSafeUser(mp.username);
-      if (!mUser || !(await validateSessionToken(mUser, mp.token || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid. Silakan login ulang.' });
-      const claimRes = await missionClaim(mUser);
-      if (!claimRes.ok) return jsonResponse(res, claimRes.status || 400, { success: false, message: claimRes.message });
-      const cu = claimRes.userObj;
-      const cUsed = cu.activatedEmails ? cu.activatedEmails.length : 0;
-      const cTotal = Number(cu.baseQuota || BASE_QUOTA) + Number(cu.bonusQuota || 0);
-      jsonResponse(res, 200, { success: true, message: 'Berhasil! +' + claimRes.rewardRequests + ' request bonus.', usedQuota: cUsed, bonusQuota: Number(cu.bonusQuota || 0), totalQuota: cTotal, state: await missionGetState(mUser) });
-
-    } else if (parsedUrl.pathname === '/api/admin/mission' && req.method === 'GET') {
-      const aUser = missionSafeUser(parsedUrl.searchParams.get('username'));
-      if (!aUser || !(await validateSessionToken(aUser, parsedUrl.searchParams.get('token') || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid.' });
-      const aObj = await getUserFromDb(aUser);
-      if (!aObj || !aObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Akses ditolak!' });
-      const curMission = await getMissionFromDb(true);
-      jsonResponse(res, 200, { success: true, mission: curMission || null, stats: await getMissionStatsFromDb(curMission && curMission.id) });
-
-    } else if (parsedUrl.pathname === '/api/admin/mission/save' && req.method === 'POST') {
-      const mp = JSON.parse((await readBody(req)) || '{}');
-      const aUser = missionSafeUser(mp.username);
-      if (!aUser || !(await validateSessionToken(aUser, mp.token || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid.' });
-      const aObj = await getUserFromDb(aUser);
-      if (!aObj || !aObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Akses ditolak!' });
-      const built = missionBuildFromAdmin(mp, aUser);
-      if (built.error) return jsonResponse(res, 400, { success: false, message: built.error });
-      await saveMissionToDb(built.mission);   // id baru => semua progres/hadiah misi lama yang belum diklaim otomatis hangus
-      jsonResponse(res, 200, { success: true, message: 'Misi baru diterbitkan. Hadiah misi lama yang belum diklaim hangus.', mission: built.mission });
-
-    } else if (parsedUrl.pathname === '/api/admin/mission/stop' && req.method === 'POST') {
-      const mp = JSON.parse((await readBody(req)) || '{}');
-      const aUser = missionSafeUser(mp.username);
-      if (!aUser || !(await validateSessionToken(aUser, mp.token || ''))) return jsonResponse(res, 401, { success: false, message: 'Sesi tidak valid.' });
-      const aObj = await getUserFromDb(aUser);
-      if (!aObj || !aObj.isAdmin) return jsonResponse(res, 403, { success: false, message: 'Akses ditolak!' });
-      const curMission = await getMissionFromDb(true);
-      if (!curMission || !curMission.active) return jsonResponse(res, 400, { success: false, message: 'Tidak ada misi aktif.' });
-      curMission.active = false;
-      curMission.stoppedAt = Date.now();
-      await saveMissionToDb(curMission);
-      jsonResponse(res, 200, { success: true, message: 'Misi dihentikan. Hadiah yang belum diklaim hangus.' });
 
     } else if (parsedUrl.pathname === '/api/redeem' && req.method === 'POST') {
       const body = await readBody(req);
@@ -7729,7 +7119,6 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         await am.magiclink(email);
-        missionTrackSafe(cleanUser, 'feature', 'generator');
         const result = { success: true, message: 'Magic link berhasil dikirim.' };
         const orderId = generateOrderId('AM');
         await saveOrderToDb(orderId, { orderId, username: cleanUser, type: 'am', detail: email, result: 'Magic link berhasil dikirim', timestamp: Date.now(), quotaEntry });
