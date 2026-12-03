@@ -1442,7 +1442,7 @@ const AM_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, lik
 // ====== API KYZZNEKOO (kirim magic link & verifikasi link) ======
 // Memakai config.base + config.kyzznekooApiKey. Path endpoint bisa diubah lewat environment variable.
 const KYZZ_MAGIC_PATH = process.env.KYZZ_MAGIC_PATH || '/api/alightmotion/v5/magiclink';
-const KYZZ_VERIF_PATH = process.env.KYZZ_VERIF_PATH || '/api/alightmotion/v5/verif';
+const KYZZ_VERIF_PATH = process.env.KYZZ_VERIF_PATH || '/api/alightmotion/v5/premium';
 function kyzzRequest(method, apiPath, query, body) {
   return new Promise((resolve, reject) => {
     let u;
