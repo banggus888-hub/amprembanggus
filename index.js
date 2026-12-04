@@ -88,7 +88,7 @@ const INSTAGRAM_LIKES_TIMEOUT = 120000;
 //   AI_FREE_LIMIT   = (opsional) jumlah chat gratis untuk user biasa per periode (bawaan 10)
 //   AI_WINDOW_HOURS = (opsional) lama periode limit dalam jam (bawaan 3)
 const AI_PROVIDER = (function () { const p = String(process.env.AI_PROVIDER || 'gemini').toLowerCase(); return (p === 'anthropic' || p === 'openai') ? p : 'gemini'; })();
-const AI_API_KEY = String(process.env.AI_API_KEY || 'AQ.Ab8RN6KmwLbggTnAysnSsamOtK_Ez6lg_EKnTuy9vjSHved7jg');
+const AI_API_KEY = String(process.env.AI_API_KEY || 'AQ.Ab8RN6Jz3KphYX6CRE5mNJke4orRhNX3Tn9txBc7vx8e6ExhfA');
 const AI_API_URL = String(process.env.AI_API_URL || (AI_PROVIDER === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : 'https://api.openai.com/v1/chat/completions'));
 const AI_MODEL = String(process.env.AI_MODEL || (AI_PROVIDER === 'anthropic' ? 'claude-sonnet-4-6' : (AI_PROVIDER === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini')));
 const AI_FREE_LIMIT = Math.max(1, Math.floor(Number(process.env.AI_FREE_LIMIT) || 10));
