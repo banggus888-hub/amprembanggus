@@ -1839,6 +1839,521 @@ function sendHtmlPage(req, res) {
 // ==========================================
 // HTML TEMPLATE
 // ==========================================
+// ====== UI PANEL BANGGUS AI (HTML + CSS + JS client) ======
+// Memakai String.raw agar backslash/regex di script client tidak berubah saat dimasukkan ke template halaman.
+const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" aria-modal="true" aria-label="AI Banggus">
+<div class="bai-shell">
+  <header class="bai-head">
+    <div class="bai-brand">
+      <div class="bai-logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg></div>
+      <div class="bai-title"><b>Banggus AI</b><span id="banggus-ai-status" class="bai-status"><i class="bai-dot"></i><em>Siap membantu</em></span></div>
+    </div>
+    <div class="bai-actions">
+      <button type="button" id="banggus-ai-admin-btn" class="bai-icon hide" onclick="BanggusAI.toggleAdmin()" title="Kontrol AI" aria-label="Kontrol AI"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+      <button type="button" class="bai-icon" onclick="BanggusAI.clear()" title="Chat baru" aria-label="Chat baru"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></button>
+      <button type="button" class="bai-icon" onclick="BanggusAI.toggle()" title="Tutup (Esc)" aria-label="Tutup"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+  </header>
+
+  <div class="bai-bar">
+    <select id="banggus-ai-model" aria-label="Pilih model AI"></select>
+    <div class="bai-quota">
+      <span id="banggus-ai-quota">Memuat...</span>
+      <div class="bai-meter"><i id="banggus-ai-meter"></i></div>
+    </div>
+  </div>
+
+  <div id="banggus-ai-admin">
+    <div class="bai-admin-top"><b>Kontrol AI Banggus</b><label class="bai-check"><input id="banggus-ai-enabled" type="checkbox"> AI aktif</label></div>
+    <div class="bai-admin-grid">
+      <label>Limit gratis / hari<input id="banggus-ai-limit" type="number" min="1" max="500"></label>
+      <label>Biaya perpanjangan (request)<input id="banggus-ai-cost" type="number" min="1"></label>
+      <label>Durasi perpanjangan (jam)<input id="banggus-ai-hours" type="number" min="1" max="720"></label>
+      <label>Level user biasa<select id="banggus-free-level"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
+      <label>Level VIP<select id="banggus-vip-level"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
+    </div>
+    <div class="bai-admin-top" style="margin-top:12px"><b>Daftar model AI</b><button type="button" class="bai-btn bai-btn-soft" onclick="BanggusAI.addModel()">+ Tambah model</button></div>
+    <div id="banggus-ai-model-editor" class="bai-models"></div>
+    <div class="bai-admin-foot"><button type="button" class="bai-btn" onclick="BanggusAI.saveAdmin()">Simpan pengaturan</button><span id="banggus-ai-admin-note" role="status"></span></div>
+  </div>
+
+  <main id="banggus-ai-messages" class="bai-messages" aria-live="polite"></main>
+
+  <footer class="bai-composer">
+    <div id="banggus-ai-attach" class="bai-attach hide"><span id="banggus-ai-file-name"></span><button type="button" onclick="BanggusAI.removeFile()" aria-label="Hapus lampiran">&times;</button></div>
+    <div class="bai-input-row">
+      <label class="bai-icon bai-clip" title="Lampirkan file teks" aria-label="Lampirkan file teks"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><input id="banggus-ai-file" type="file" accept=".txt,.md,.csv,.json,.js,.html,.css,.py,.log,text/plain" onchange="BanggusAI.fileChanged(this)"></label>
+      <textarea id="banggus-ai-input" rows="1" maxlength="12000" placeholder="Tulis pesan ke Banggus..." aria-label="Pesan"></textarea>
+      <button type="button" id="banggus-ai-send" class="bai-send" onclick="BanggusAI.send()" aria-label="Kirim"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>
+    </div>
+    <div class="bai-foot"><span>Enter kirim &middot; Shift+Enter baris baru</span><button type="button" id="banggus-ai-extend" onclick="BanggusAI.extend()">Perpanjang AI (20 request)</button></div>
+  </footer>
+</div>
+</section>
+<style>
+#banggus-ai-panel{display:none;position:fixed;inset:0;z-index:9990;align-items:center;justify-content:center;background:rgba(6,8,12,.78);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;color:var(--text-0,#e8ebf0)}
+#banggus-ai-panel.open{display:flex}
+#banggus-ai-panel *{box-sizing:border-box}
+.bai-shell{display:flex;flex-direction:column;width:100%;height:100%;height:100dvh;background:var(--bg-0,#0e1013);overflow:hidden;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+@media(min-width:760px){.bai-shell{width:min(920px,calc(100vw - 48px));height:min(860px,calc(100vh - 48px));height:min(860px,calc(100dvh - 48px));border:1px solid var(--line-2,#2d333f);border-radius:18px;box-shadow:0 24px 80px rgba(0,0,0,.55);padding:0}}
+.bai-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;background:var(--bg-1,#15181d);border-bottom:1px solid var(--line,#232832)}
+.bai-brand{display:flex;align-items:center;gap:11px;min-width:0}
+.bai-logo{flex:0 0 38px;width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(135deg,var(--accent,#3b7de6),var(--accent-2,#2f6cc7));box-shadow:0 6px 18px var(--accent-soft,rgba(59,125,230,.25))}
+.bai-logo-lg{width:56px;height:56px;flex-basis:56px;border-radius:16px;margin:0 auto 14px}
+.bai-logo-lg svg{width:28px;height:28px}
+.bai-title{display:flex;flex-direction:column;min-width:0;line-height:1.25}
+.bai-title b{font-size:15px;font-weight:700;letter-spacing:-.01em}
+.bai-status{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-2,#727b8a)}
+.bai-status em{font-style:normal}
+.bai-dot{width:7px;height:7px;border-radius:50%;background:var(--ok,#4cbf8b);display:inline-block}
+.bai-status[data-s="busy"] .bai-dot{background:var(--warn,#e0a63c);animation:baiPulse 1s infinite}
+.bai-status[data-s="off"] .bai-dot,.bai-status[data-s="err"] .bai-dot{background:var(--err,#e8686a)}
+.bai-actions{display:flex;gap:4px;flex-shrink:0}
+.bai-icon{width:36px;height:36px;border-radius:10px;border:0;background:transparent;color:var(--text-1,#a4acba);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s,color .15s}
+.bai-icon:hover{background:var(--bg-2,#1b1f26);color:var(--text-0,#e8ebf0)}
+.bai-icon:focus-visible,.bai-btn:focus-visible,.bai-chip:focus-visible,.bai-send:focus-visible{outline:2px solid var(--accent,#3b7de6);outline-offset:2px}
+.bai-bar{display:flex;align-items:center;gap:12px;padding:9px 14px;border-bottom:1px solid var(--line,#232832);background:var(--bg-1,#15181d)}
+#banggus-ai-model{flex:0 1 220px;min-width:0;background:var(--bg-0,#0e1013);color:var(--text-0,#e8ebf0);border:1px solid var(--line-2,#2d333f);border-radius:9px;padding:7px 10px;font:inherit;font-size:12.5px}
+.bai-quota{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;align-items:flex-end;font-size:11.5px;color:var(--text-1,#a4acba)}
+.bai-meter{width:100%;max-width:200px;height:5px;border-radius:99px;background:var(--bg-2,#1b1f26);overflow:hidden}
+.bai-meter i{display:block;height:100%;width:0;border-radius:99px;background:var(--accent,#3b7de6);transition:width .35s}
+.bai-meter i[data-s="ok"]{background:var(--ok,#4cbf8b)}
+.bai-meter i[data-s="warn"]{background:var(--warn,#e0a63c)}
+.bai-meter i[data-s="err"]{background:var(--err,#e8686a)}
+.bai-messages{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:20px 14px;display:flex;flex-direction:column;gap:16px;scroll-behavior:smooth}
+.bai-msg{display:flex;gap:10px;align-items:flex-start;animation:baiIn .22s ease-out}
+.bai-user{justify-content:flex-end}
+.bai-av{flex:0 0 30px;width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--accent,#3b7de6),var(--accent-2,#2f6cc7))}
+.bai-body{min-width:0;max-width:min(88%,720px)}
+.bai-user .bai-body{display:flex;flex-direction:column;align-items:flex-end}
+.bai-bubble{padding:10px 14px;border-radius:14px;line-height:1.65;font-size:14px;overflow-wrap:anywhere;max-width:100%}
+.bai-assistant .bai-bubble{background:var(--bg-2,#1b1f26);border:1px solid var(--line-2,#2d333f);border-top-left-radius:4px}
+.bai-user .bai-bubble{background:var(--accent,#3b7de6);color:#fff;border-top-right-radius:4px;white-space:pre-wrap}
+.bai-err .bai-bubble{background:var(--err-soft,rgba(232,104,106,.12));border-color:rgba(232,104,106,.4);color:#f4c3c4}
+.bai-bubble p{margin:0 0 .65em}
+.bai-bubble p:last-child,.bai-bubble ul:last-child,.bai-bubble ol:last-child{margin-bottom:0}
+.bai-bubble ul,.bai-bubble ol{margin:0 0 .65em;padding-left:1.3em}
+.bai-bubble li{margin:.15em 0}
+.bai-bubble a{color:var(--info,#5aa6e0);text-decoration:underline;text-underline-offset:2px}
+.bai-bubble strong{font-weight:700}
+.bai-bubble blockquote{margin:0 0 .65em;padding:2px 0 2px 12px;border-left:3px solid var(--accent,#3b7de6);color:var(--text-1,#a4acba)}
+.bai-bubble code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12.5px;background:rgba(127,127,127,.2);padding:1px 6px;border-radius:5px}
+.bai-h{font-weight:700;margin:.2em 0 .45em;line-height:1.35}
+.bai-h1{font-size:17px}.bai-h2{font-size:16px}.bai-h3,.bai-h4{font-size:14.5px}
+.bai-code{margin:.2em 0 .75em;border:1px solid var(--line-2,#2d333f);border-radius:10px;overflow:hidden;background:#090b0f}
+.bai-code-bar{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#12151b;font-size:11px;color:var(--text-2,#727b8a)}
+.bai-code pre{margin:0;padding:12px;overflow-x:auto}
+.bai-code pre code{background:none;padding:0;font-size:12.5px;line-height:1.6;color:#d7dce5;white-space:pre}
+.bai-meta{display:flex;align-items:center;gap:10px;margin-top:5px;padding:0 4px;font-size:10.5px;color:var(--text-2,#727b8a)}
+.bai-copy{border:0;background:none;color:var(--text-2,#727b8a);font:inherit;font-size:11px;cursor:pointer;padding:2px 4px;border-radius:5px}
+.bai-copy:hover{color:var(--text-0,#e8ebf0);background:rgba(127,127,127,.18)}
+.bai-file{display:inline-block;margin-top:7px;padding:7px 12px;border-radius:9px;border:1px solid var(--line-2,#2d333f);background:var(--bg-1,#15181d);color:var(--info,#5aa6e0);font-size:12.5px;text-decoration:none}
+.bai-typing{display:flex;gap:5px;align-items:center;padding:14px 16px}
+.bai-typing i{width:7px;height:7px;border-radius:50%;background:var(--text-2,#727b8a);animation:baiBounce 1.1s infinite ease-in-out}
+.bai-typing i:nth-child(2){animation-delay:.15s}.bai-typing i:nth-child(3){animation-delay:.3s}
+.bai-welcome{margin:auto;max-width:520px;text-align:center;padding:24px 8px}
+.bai-welcome h2{margin:0 0 6px;font-size:21px;font-weight:700;letter-spacing:-.02em}
+.bai-welcome p{margin:0 0 20px;color:var(--text-2,#727b8a);font-size:13.5px;line-height:1.55}
+.bai-chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.bai-chip{border:1px solid var(--line-2,#2d333f);background:var(--bg-1,#15181d);color:var(--text-1,#a4acba);padding:9px 13px;border-radius:999px;font:inherit;font-size:12.5px;cursor:pointer;transition:border-color .15s,color .15s,background .15s}
+.bai-chip:hover{border-color:var(--accent,#3b7de6);color:var(--text-0,#e8ebf0);background:var(--accent-soft,rgba(59,125,230,.14))}
+.bai-composer{padding:10px 12px 8px;background:var(--bg-1,#15181d);border-top:1px solid var(--line,#232832)}
+.bai-attach{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;padding:6px 8px 6px 12px;border-radius:9px;background:var(--accent-soft,rgba(59,125,230,.14));border:1px solid var(--accent,#3b7de6);font-size:12px}
+.bai-attach span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bai-attach button{border:0;background:none;color:inherit;font-size:18px;line-height:1;cursor:pointer;padding:0 6px}
+.bai-input-row{display:flex;align-items:flex-end;gap:6px;padding:6px;border-radius:16px;background:var(--bg-0,#0e1013);border:1px solid var(--line-2,#2d333f);transition:border-color .15s,box-shadow .15s}
+.bai-input-row:focus-within{border-color:var(--accent,#3b7de6);box-shadow:0 0 0 3px var(--accent-soft,rgba(59,125,230,.14))}
+.bai-clip input{display:none}
+#banggus-ai-input{flex:1;min-width:0;resize:none;max-height:160px;border:0;outline:0;background:transparent;color:var(--text-0,#e8ebf0);font:inherit;font-size:14px;line-height:1.5;padding:8px 4px}
+.bai-send{flex:0 0 36px;width:36px;height:36px;border-radius:11px;border:0;background:var(--accent,#3b7de6);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:filter .15s,opacity .15s}
+.bai-send:hover:not(:disabled){filter:brightness(1.12)}
+.bai-send:disabled{opacity:.45;cursor:not-allowed}
+.bai-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;padding:0 4px;font-size:11px;color:var(--text-2,#727b8a)}
+.bai-foot button{border:0;background:none;color:var(--accent,#3b7de6);font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;padding:2px 0}
+.bai-foot button:hover{text-decoration:underline}
+#banggus-ai-admin{display:none;max-height:46vh;max-height:46dvh;overflow-y:auto;padding:14px;background:var(--bg-1,#15181d);border-bottom:1px solid var(--line,#232832)}
+#banggus-ai-admin.open{display:block}
+.bai-admin-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:13px}
+.bai-check{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-1,#a4acba)}
+.bai-admin-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+#banggus-ai-admin label{font-size:11px;color:var(--text-1,#a4acba)}
+#banggus-ai-admin input:not([type="checkbox"]),#banggus-ai-admin select{display:block;width:100%;margin-top:4px;padding:8px 10px;background:var(--bg-0,#0e1013);color:var(--text-0,#e8ebf0);border:1px solid var(--line-2,#2d333f);border-radius:8px;font:inherit;font-size:12.5px}
+.bai-btn{border:0;border-radius:9px;padding:8px 14px;background:var(--accent,#3b7de6);color:#fff;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
+.bai-btn:hover{filter:brightness(1.1)}
+.bai-btn-soft{background:var(--bg-2,#1b1f26);color:var(--text-0,#e8ebf0);border:1px solid var(--line-2,#2d333f)}
+.bai-models{display:grid;gap:8px}
+.bai-admin-foot{display:flex;align-items:center;gap:12px;margin-top:12px}
+#banggus-ai-admin-note{font-size:12px;color:var(--ok,#4cbf8b)}
+#banggus-ai-admin-note.bad{color:var(--err,#e8686a)}
+.banggus-model-card{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:11px;background:var(--bg-0,#0e1013);border:1px solid var(--line-2,#2d333f);border-radius:11px}
+.banggus-model-card label{min-width:0}
+.banggus-model-card .model-flags{grid-column:1/-1;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.banggus-model-card .model-flags label{display:flex;align-items:center;gap:6px}
+.banggus-model-card .model-flags input{width:auto;margin:0}
+.banggus-model-card .model-flags button{margin-left:auto;padding:6px 10px;border:1px solid rgba(232,104,106,.45);border-radius:8px;background:var(--err-soft,rgba(232,104,106,.12));color:#f4c3c4;font:inherit;font-size:12px;cursor:pointer}
+@keyframes baiIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes baiBounce{0%,80%,100%{transform:translateY(0);opacity:.45}40%{transform:translateY(-5px);opacity:1}}
+@keyframes baiPulse{0%,100%{opacity:1}50%{opacity:.35}}
+@media(max-width:560px){.bai-bar{flex-wrap:wrap}#banggus-ai-model{flex:1 1 100%}.bai-quota{align-items:stretch}.bai-meter{max-width:none}.bai-body{max-width:92%}.bai-foot span{display:none}.bai-foot{justify-content:flex-end}.banggus-model-card{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){.bai-msg,.bai-typing i,.bai-dot{animation:none!important}.bai-messages{scroll-behavior:auto}}
+</style>
+<script>
+(function(){
+ var BT=String.fromCharCode(96);
+ var LOGO='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>';
+ var SUGGEST=['Tulis caption promosi yang singkat dan menarik','Jelaskan sesuatu dengan bahasa yang sederhana','Bantu saya memperbaiki kode program','Beri ide konten video pendek'];
+ var TEXT_EXT=/\.(txt|md|csv|json|js|html|css|py|log)$/i;
+ var state={file:null,history:[],msgs:[],settings:null,adminSettings:null,busy:false,restoredFor:null,adminLoaded:false};
+ function el(id){return document.getElementById(id);}
+ function auth(){return {username:localStorage.getItem('savedUsername')||'',token:localStorage.getItem('authToken')||''};}
+ function toast(m,t){if(typeof showToast==='function')showToast(m,t||'error',3500);}
+ function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+ function chatKey(){return 'banggus_ai_chat_'+(auth().username||'tamu');}
+ function modelKey(){return 'banggus_ai_model_'+(auth().username||'tamu');}
+ function saveChat(){try{localStorage.setItem(chatKey(),JSON.stringify(state.msgs.slice(-40)));}catch(e){}}
+ function loadChat(){try{var r=JSON.parse(localStorage.getItem(chatKey())||'[]');return Array.isArray(r)?r:[];}catch(e){return [];}}
+ function fmtTime(t){try{return new Date(t).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'});}catch(e){return '';}}
+ function fmtDateTime(t){try{return new Date(t).toLocaleString('id-ID',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'});}catch(e){return '';}}
+
+ function copyText(text,btn){
+  function done(){if(!btn)return;var o=btn.textContent;btn.textContent='Tersalin';setTimeout(function(){btn.textContent=o;},1400);}
+  function fallback(){try{var ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0;top:0';document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();done();}catch(e){toast('Gagal menyalin');}}
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(done,fallback);else fallback();
+ }
+
+ /* ===== Markdown ringan (aman: semua teks di-escape dulu) ===== */
+ function inline(raw){
+  var keep=[];
+  function hold(h){keep.push(h);return '@@k'+(keep.length-1)+'@@';}
+  var s=String(raw);
+  s=s.replace(new RegExp(BT+'([^'+BT+']+)'+BT,'g'),function(_,c){return hold('<code>'+esc(c)+'</code>');});
+  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,function(_,t,u){return hold('<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(t)+'</a>');});
+  s=s.replace(/(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g,function(u){return hold('<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(u)+'</a>');});
+  s=esc(s);
+  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+  s=s.replace(/(^|[^*])\*([^*\s][^*]*)\*/g,'$1<em>$2</em>');
+  s=s.replace(/@@k(\d+)@@/g,function(_,i){return keep[+i];});
+  return s;
+ }
+ function codeBlock(code,lang){
+  return '<div class="bai-code"><div class="bai-code-bar"><span>'+esc(lang||'kode')+'</span><button type="button" class="bai-copy" data-copy="code">Salin</button></div><pre><code>'+esc(code)+'</code></pre></div>';
+ }
+ function render(md){
+  var fence=BT+BT+BT,lines=String(md).replace(/\r/g,'').split('\n'),out=[],i=0;
+  var reUl=/^\s*[-*\u2022]\s+/,reOl=/^\s*\d+[.)]\s+/,reQ=/^>\s?/,reH=/^(#{1,4})\s+(.*)$/;
+  function special(l){return l.trim().indexOf(fence)===0||reH.test(l)||reUl.test(l)||reOl.test(l)||reQ.test(l);}
+  while(i<lines.length){
+   var ln=lines[i],m;
+   if(ln.trim().indexOf(fence)===0){
+    var lang=ln.trim().slice(3).trim(),buf=[];i++;
+    while(i<lines.length&&lines[i].trim().indexOf(fence)!==0){buf.push(lines[i]);i++;}
+    i++;out.push(codeBlock(buf.join('\n'),lang));continue;
+   }
+   if((m=reH.exec(ln))){out.push('<div class="bai-h bai-h'+m[1].length+'">'+inline(m[2])+'</div>');i++;continue;}
+   if(reUl.test(ln)){var ul=[];while(i<lines.length&&reUl.test(lines[i])){ul.push('<li>'+inline(lines[i].replace(reUl,''))+'</li>');i++;}out.push('<ul>'+ul.join('')+'</ul>');continue;}
+   if(reOl.test(ln)){var ol=[];while(i<lines.length&&reOl.test(lines[i])){ol.push('<li>'+inline(lines[i].replace(reOl,''))+'</li>');i++;}out.push('<ol>'+ol.join('')+'</ol>');continue;}
+   if(reQ.test(ln)){var q=[];while(i<lines.length&&reQ.test(lines[i])){q.push(inline(lines[i].replace(reQ,'')));i++;}out.push('<blockquote>'+q.join('<br>')+'</blockquote>');continue;}
+   if(!ln.trim()){i++;continue;}
+   var p=[inline(ln)];i++;
+   while(i<lines.length&&lines[i].trim()&&!special(lines[i])){p.push(inline(lines[i]));i++;}
+   out.push('<p>'+p.join('<br>')+'</p>');
+  }
+  return out.join('');
+ }
+
+ /* ===== UI helpers ===== */
+ function scrollEnd(){var m=el('banggus-ai-messages');m.scrollTop=m.scrollHeight;}
+ function setStatus(s){
+  var box=el('banggus-ai-status');if(!box)return;
+  box.setAttribute('data-s',s);
+  box.querySelector('em').textContent=s==='busy'?'Sedang mengetik...':s==='off'?'Dinonaktifkan admin':s==='err'?'Tidak terhubung':'Siap membantu';
+ }
+ function setQuota(text,pct,cls){
+  el('banggus-ai-quota').textContent=text;
+  var m=el('banggus-ai-meter');m.style.width=Math.max(0,Math.min(100,pct))+'%';
+  if(cls)m.setAttribute('data-s',cls);else m.removeAttribute('data-s');
+ }
+ function updateQuota(d){
+  var ext=Number(d.extensionUntil||0)>Date.now(),txt,pct,cls='';
+  if(d.vip){txt='VIP \u00b7 tanpa batas';pct=100;cls='ok';}
+  else if(ext){txt='Diperpanjang hingga '+fmtDateTime(d.extensionUntil);pct=100;cls='ok';}
+  else{var used=Number(d.used||0),lim=Number(d.limit||0)||1;txt=used+' / '+lim+' pesan hari ini';pct=Math.min(100,Math.round(used/lim*100));cls=pct>=100?'err':(pct>=80?'warn':'');}
+  setQuota(txt,pct,cls);
+  var eb=el('banggus-ai-extend');
+  if(eb){eb.classList.toggle('hide',!!d.vip);eb.textContent='Perpanjang AI ('+(d.extensionCost||20)+' request)';}
+ }
+ function setBusy(b){
+  el('banggus-ai-send').disabled=b;
+  el('banggus-ai-input').disabled=b;
+  setStatus(b?'busy':(state.settings&&state.settings.enabled===false?'off':'on'));
+ }
+ function autoGrow(){var t=el('banggus-ai-input');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,160)+'px';}
+ function showAttach(){
+  var box=el('banggus-ai-attach');
+  if(state.file){el('banggus-ai-file-name').textContent='\ud83d\udcce '+state.file.name+' ('+Math.max(1,Math.round(state.file.size/1024))+' KB)';box.classList.remove('hide');}
+  else{el('banggus-ai-file-name').textContent='';box.classList.add('hide');}
+ }
+ function welcome(){
+  var root=el('banggus-ai-messages');root.innerHTML='';
+  var w=document.createElement('div');w.className='bai-welcome';
+  w.innerHTML='<div class="bai-logo bai-logo-lg">'+LOGO+'</div><h2>Halo, ada yang bisa dibantu?</h2><p>Tanya apa saja, minta dibuatkan teks, atau lampirkan file teks untuk dianalisis.</p><div class="bai-chips"></div>';
+  var chips=w.querySelector('.bai-chips');
+  SUGGEST.forEach(function(s){
+   var b=document.createElement('button');b.type='button';b.className='bai-chip';b.textContent=s;
+   b.onclick=function(){el('banggus-ai-input').value=s;autoGrow();BanggusAI.send();};
+   chips.appendChild(b);
+  });
+  root.appendChild(w);
+ }
+ function addMsg(role,content,o){
+  o=o||{};
+  var root=el('banggus-ai-messages');
+  var w=root.querySelector('.bai-welcome');if(w)w.remove();
+  var row=document.createElement('div');
+  row.className='bai-msg bai-'+role+(o.error?' bai-err':'');
+  row.setAttribute('data-raw',content);
+  if(role==='assistant'){var av=document.createElement('div');av.className='bai-av';av.textContent='B';row.appendChild(av);}
+  var body=document.createElement('div');body.className='bai-body';
+  var bub=document.createElement('div');bub.className='bai-bubble';
+  if(role==='user')bub.textContent=content;else bub.innerHTML=render(content);
+  body.appendChild(bub);
+  if(o.file&&o.file.url){
+   var a=document.createElement('a');a.className='bai-file';a.href=o.file.url;a.download=o.file.name||'banggus.txt';
+   a.textContent='\u2b07 Unduh '+(o.file.name||'file');body.appendChild(a);
+  }
+  var meta=document.createElement('div');meta.className='bai-meta';
+  var ts=document.createElement('span');ts.textContent=fmtTime(o.time||Date.now());meta.appendChild(ts);
+  if(role==='assistant'&&!o.error){
+   var cb=document.createElement('button');cb.type='button';cb.className='bai-copy';cb.setAttribute('data-copy','msg');cb.textContent='Salin';meta.appendChild(cb);
+  }
+  body.appendChild(meta);row.appendChild(body);root.appendChild(row);scrollEnd();
+  return row;
+ }
+ function typing(on){
+  var root=el('banggus-ai-messages'),t=el('banggus-ai-typing');
+  if(!on){if(t)t.remove();return;}
+  if(t)return;
+  var w=root.querySelector('.bai-welcome');if(w)w.remove();
+  t=document.createElement('div');t.id='banggus-ai-typing';t.className='bai-msg bai-assistant';
+  t.innerHTML='<div class="bai-av">B</div><div class="bai-body"><div class="bai-bubble bai-typing"><i></i><i></i><i></i></div></div>';
+  root.appendChild(t);scrollEnd();
+ }
+ function restore(){
+  var saved=loadChat();
+  state.msgs=saved;
+  state.history=saved.slice(-12).map(function(m){return {role:m.role,content:m.content};});
+  var root=el('banggus-ai-messages');root.innerHTML='';
+  if(!saved.length){welcome();return;}
+  saved.forEach(function(m){addMsg(m.role,m.content,{time:m.t});});
+ }
+
+ /* ===== Jaringan ===== */
+ async function post(url,data){
+  var r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},auth(),data))});
+  var d;try{d=await r.json();}catch(e){throw new Error('Server tidak merespons dengan benar. Coba lagi.');}
+  if(!r.ok||d.success===false)throw new Error(d.message||'Permintaan gagal');
+  return d;
+ }
+ async function load(){
+  var a=auth();
+  if(!a.username||!a.token){setQuota('Login untuk menggunakan',0,'');return;}
+  try{
+   var r=await fetch('/api/banggus-ai/settings?username='+encodeURIComponent(a.username),{headers:{'X-Token':a.token}});
+   var d=await r.json();
+   if(!r.ok||!d.success)throw new Error(d.message||'Gagal memuat');
+   state.settings=d;
+   var sel=el('banggus-ai-model'),want=sel.value||localStorage.getItem(modelKey())||'';
+   sel.innerHTML='';
+   (d.models||[]).forEach(function(m){var o=document.createElement('option');o.value=m.id;o.textContent=m.name+(m.speed?' \u00b7 '+m.speed:'');sel.appendChild(o);});
+   if(want&&Array.prototype.some.call(sel.options,function(o){return o.value===want;}))sel.value=want;
+   updateQuota(d);
+   setStatus(d.enabled===false?'off':'on');
+   if(typeof isAdminUser!=='undefined'&&isAdminUser){
+    el('banggus-ai-admin-btn').classList.remove('hide');
+    var nav=el('nav-banggus-ai-admin');if(nav)nav.classList.remove('hide');
+   }
+  }catch(e){setQuota('Gagal memuat. Coba lagi.',0,'');setStatus('err');}
+ }
+ async function loadAdmin(){
+  var a=auth();
+  try{
+   var ar=await fetch('/api/banggus-ai/admin-settings?username='+encodeURIComponent(a.username),{headers:{'X-Token':a.token}});
+   var ad=await ar.json();
+   if(!ad.success)throw new Error(ad.message||'Gagal');
+   state.adminSettings=ad.settings;state.adminLoaded=true;
+   el('banggus-ai-enabled').checked=ad.settings.enabled!==false;
+   el('banggus-ai-limit').value=ad.settings.freeDailyLimit||20;
+   el('banggus-ai-cost').value=ad.settings.extensionCost||20;
+   el('banggus-ai-hours').value=ad.settings.extensionHours||24;
+   el('banggus-free-level').value=ad.settings.freeLevel||'medium';
+   el('banggus-vip-level').value=ad.settings.vipLevel||'high';
+   renderAdminModels(ad.settings.models||[]);
+  }catch(e){adminNote('Gagal memuat pengaturan admin.',true);}
+ }
+ function adminNote(text,bad){var n=el('banggus-ai-admin-note');n.textContent=text;n.className=bad?'bad':'';clearTimeout(adminNote.t);adminNote.t=setTimeout(function(){n.textContent='';},4000);}
+ function collectModels(){
+  return Array.from(el('banggus-ai-model-editor').querySelectorAll('.banggus-model-card')).map(function(card){
+   var m={};card.querySelectorAll('[data-field]').forEach(function(x){m[x.dataset.field]=x.type==='checkbox'?x.checked:x.value;});return m;
+  });
+ }
+ function renderAdminModels(models){
+  var root=el('banggus-ai-model-editor');root.innerHTML='';
+  (models||[]).forEach(function(m,index){
+   var card=document.createElement('div');card.className='banggus-model-card';card.dataset.index=String(index);
+   function field(label,key,type,value){
+    var wrap=document.createElement('label');wrap.textContent=label;
+    var input=document.createElement(type==='select'?'select':'input');
+    if(type!=='select')input.type=type;
+    input.dataset.field=key;
+    if(type==='select'){[['low','Rendah'],['medium','Sedang'],['high','Tinggi']].forEach(function(p){var o=document.createElement('option');o.value=p[0];o.textContent=p[1];input.appendChild(o);});}
+    input.value=value==null?'':String(value);wrap.appendChild(input);return wrap;
+   }
+   card.appendChild(field('ID Model','id','text',m.id));
+   card.appendChild(field('Nama model','name','text',m.name));
+   card.appendChild(field('Provider model','providerModel','text',m.providerModel));
+   card.appendChild(field('Level','level','select',m.level||'medium'));
+   card.appendChild(field('Kecepatan','speed','text',m.speed||'normal'));
+   var flags=document.createElement('div');flags.className='model-flags';
+   [['vipOnly','Khusus VIP',!!m.vipOnly],['active','Aktif',m.active!==false]].forEach(function(f){
+    var l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.dataset.field=f[0];c.checked=f[2];l.appendChild(c);l.append(' '+f[1]);flags.appendChild(l);
+   });
+   var rm=document.createElement('button');rm.type='button';rm.textContent='Hapus';rm.onclick=function(){card.remove();};flags.appendChild(rm);
+   card.appendChild(flags);root.appendChild(card);
+  });
+ }
+ function fileToPayload(file){
+  return new Promise(function(resolve,reject){
+   var reader=new FileReader();
+   reader.onload=function(){resolve({name:file.name,type:'text/plain',data:String(reader.result)});};
+   reader.onerror=function(){reject(new Error('Gagal membaca file.'));};
+   reader.readAsDataURL(file);
+  });
+ }
+ function setNavActive(isAi){
+  document.querySelectorAll('[data-nav]').forEach(function(n){
+   var cur=(typeof currentView!=='undefined')?currentView:'generator';
+   n.classList.toggle('active',isAi?n.dataset.nav==='banggusai':n.dataset.nav===cur);
+  });
+ }
+
+ window.BanggusAI={
+  open:function(){
+   var drawer=el('nav-drawer');
+   if(drawer&&drawer.classList.contains('open')&&typeof toggleMenu==='function')toggleMenu();
+   el('banggus-ai-panel').classList.add('open');
+   document.body.style.overflow='hidden';
+   setNavActive(true);
+   var user=auth().username;
+   if(state.restoredFor!==user){state.restoredFor=user;state.adminLoaded=false;restore();}
+   load();
+   if(window.innerWidth>760)setTimeout(function(){el('banggus-ai-input').focus();},60);
+  },
+  close:function(){
+   el('banggus-ai-panel').classList.remove('open');
+   document.body.style.overflow='';
+   setNavActive(false);
+  },
+  toggle:function(){if(el('banggus-ai-panel').classList.contains('open'))this.close();else this.open();},
+  openAdmin:function(){
+   if(typeof isAdminUser==='undefined'||!isAdminUser)return;
+   this.open();
+   var box=el('banggus-ai-admin');
+   if(!box.classList.contains('open'))this.toggleAdmin();
+  },
+  toggleAdmin:function(){
+   var box=el('banggus-ai-admin');box.classList.toggle('open');
+   if(box.classList.contains('open')&&!state.adminLoaded)loadAdmin();
+  },
+  addModel:function(){
+   var models=collectModels(),id='banggus-model-baru',n=2;
+   while(models.some(function(m){return m.id===id;})){id='banggus-model-baru-'+(n++);}
+   models.push({id:id,name:'Model AI Baru',providerModel:'standard',level:'medium',speed:'normal',vipOnly:false,active:true});
+   renderAdminModels(models);
+  },
+  clear:function(){
+   state.msgs=[];state.history=[];
+   try{localStorage.removeItem(chatKey());}catch(e){}
+   welcome();
+  },
+  fileChanged:function(input){
+   var f=input.files&&input.files[0];input.value='';
+   if(!f)return;
+   if(!TEXT_EXT.test(f.name))return toast('Hanya file teks yang didukung (.txt, .md, .csv, .json, .js, .html, .css, .py, .log).');
+   if(f.size>2*1024*1024)return toast('Ukuran file maksimal 2 MB.');
+   state.file=f;showAttach();
+  },
+  removeFile:function(){state.file=null;showAttach();},
+  async send(){
+   if(state.busy)return;
+   var input=el('banggus-ai-input'),message=input.value.trim(),file=state.file;
+   if(!message&&!file)return;
+   state.busy=true;
+   var shown=message||('Lampiran: '+file.name);
+   addMsg('user',shown+(message&&file?'\n\ud83d\udcce '+file.name:''));
+   input.value='';autoGrow();setBusy(true);typing(true);
+   try{
+    var payload={message:message,model:el('banggus-ai-model').value,history:state.history};
+    if(file)payload.file=await fileToPayload(file);
+    var d=await post('/api/banggus-ai/chat',payload);
+    typing(false);
+    addMsg('assistant',d.response,{file:d.file});
+    var now=Date.now();
+    state.msgs.push({role:'user',content:shown,t:now},{role:'assistant',content:d.response,t:now});
+    state.history.push({role:'user',content:message||'Periksa lampiran'},{role:'assistant',content:d.response});
+    state.history=state.history.slice(-12);
+    saveChat();
+    try{localStorage.setItem(modelKey(),el('banggus-ai-model').value);}catch(e){}
+    BanggusAI.removeFile();
+    await load();
+   }catch(e){
+    typing(false);addMsg('assistant',e.message||'Terjadi kesalahan.',{error:true});
+   }finally{
+    state.busy=false;setBusy(false);
+    if(window.innerWidth>760)input.focus();
+   }
+  },
+  async extend(){
+   try{
+    var d=await post('/api/banggus-ai/extend',{});
+    addMsg('assistant',d.message||'Akses AI diperpanjang.');
+    if(d.quotaInfo&&typeof updateQuotaDisplay==='function'){try{updateQuotaDisplay(d.quotaInfo);}catch(e){}}
+    await load();
+   }catch(e){addMsg('assistant',e.message||'Gagal memperpanjang.',{error:true});}
+  },
+  async saveAdmin(){
+   try{
+    var cur=Object.assign({},state.adminSettings||{});
+    cur.enabled=el('banggus-ai-enabled').checked;
+    cur.freeDailyLimit=Number(el('banggus-ai-limit').value)||20;
+    cur.extensionCost=Number(el('banggus-ai-cost').value)||20;
+    cur.extensionHours=Number(el('banggus-ai-hours').value)||24;
+    cur.freeLevel=el('banggus-free-level').value;cur.vipLevel=el('banggus-vip-level').value;
+    cur.models=collectModels();
+    if(!cur.models.length)throw new Error('Minimal harus ada satu model AI.');
+    var ids=cur.models.map(function(m){return String(m.id||'').trim();});
+    if(ids.some(function(id,i){return !id||ids.indexOf(id)!==i;}))throw new Error('ID model wajib diisi dan tidak boleh duplikat.');
+    if(cur.models.some(function(m){return !String(m.name||'').trim()||!String(m.providerModel||'').trim();}))throw new Error('Nama dan provider model wajib diisi.');
+    var d=await post('/api/banggus-ai/admin-settings',{settings:cur});
+    state.adminSettings=d.settings;adminNote('Pengaturan tersimpan.');await load();
+   }catch(e){adminNote('Gagal: '+e.message,true);}
+  }
+ };
+
+ var inp=el('banggus-ai-input');
+ inp.addEventListener('input',autoGrow);
+ inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();BanggusAI.send();}});
+ el('banggus-ai-messages').addEventListener('click',function(e){
+  var b=e.target.closest&&e.target.closest('[data-copy]');if(!b)return;
+  var t='';
+  if(b.dataset.copy==='code'){var pre=b.closest('.bai-code').querySelector('pre');t=pre?pre.textContent:'';}
+  else{var msg=b.closest('.bai-msg');t=msg?(msg.getAttribute('data-raw')||''):'';}
+  copyText(t,b);
+ });
+ el('banggus-ai-panel').addEventListener('mousedown',function(e){if(e.target===this&&window.innerWidth>=760)BanggusAI.close();});
+ document.addEventListener('keydown',function(e){if(e.key==='Escape'&&el('banggus-ai-panel').classList.contains('open'))BanggusAI.close();});
+})();
+</script>`;
+
 const htmlTemplate = `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -2927,7 +3442,7 @@ const htmlTemplate = `<!DOCTYPE html>
       <div style="display:flex; flex-direction:column; gap:10px;">
         <a href="https://wa.me/+6283117916161" target="_blank" rel="noopener noreferrer" class="btn btn-ok" style="text-decoration:none;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
-          WHATSAP ADMIN
+          WHATSAPP ADMIN
         </a>
         <a href="https://www.tiktok.com/@banggus.am.free?_r=1&amp;_t=ZS-9BaeozlKwnU" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="text-decoration:none;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5"/></svg>
@@ -4368,7 +4883,7 @@ async function loadVipShopItems() {
       cachedVipShopItems = items;
       container.innerHTML = items.map(([id, item]) => {
         const priceFormatted = 'Rp ' + Number(item.price).toLocaleString('id-ID');
-        return '<div class="shop-item" onclick="selectVipItem(\\'' + escapeHtml(id) + '\\')"><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;"><div style="display:flex; align-items:center; gap:10px;"><div style="width:34px; height:34px; border-radius:9px; background:var(--warn-soft); display:flex; align-items:center; justify-content:center;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--warn)" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div><div><div style="font-weight:700; font-size:13px;">' + escapeHtml(item.name) + '</div><div style="font-size:10.5px; color:var(--warn);">' + item.days + ' hari</div></div></div><div class="mono" style="font-size:14px; font-weight:800; color:var(--warn);">' + priceFormatted + '</div></div><button class="btn btn-warn btn-sm" style="width:100%;">Pilih & Bayar</button></div>';
+        return '<div class="shop-item" onclick="selectVipItem(\\'' + escapeHtml(id) + '\\')"><div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:7px;"><div style="display:flex; align-items:center; gap:10px;"><div style="width:34px; height:34px; border-radius:9px; background:var(--warn-soft); display:flex; align-items:center; justify-content:center;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--warn)" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></div><div><div style="font-weight:700; font-size:13px;">' + escapeHtml(item.name) + '</div><div style="font-size:10.5px; color:var(--warn);">' + (item.requestLimit || item.days) + ' request</div></div></div><div class="mono" style="font-size:14px; font-weight:800; color:var(--warn);">' + priceFormatted + '</div></div><button class="btn btn-warn btn-sm" style="width:100%;">Pilih & Bayar</button></div>';
       }).join('');
     } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">Belum ada</p>';
   } catch(e) { container.innerHTML = '<p style="font-size:11px; color:var(--err); text-align:center; padding:12px;">Gagal</p>'; }
@@ -5883,116 +6398,7 @@ document.addEventListener('keydown', (e) => {
 });
 </script>
 
-<section id="banggus-ai-panel" aria-label="AI Banggus" style="display:none;position:fixed;inset:0;z-index:9999;width:100vw;height:100dvh;max-height:100dvh;background:#11121b;color:#f5f5fa;border:0;border-radius:0;box-shadow:0 18px 60px #0009;overflow:hidden;flex-direction:column;font:14px Inter,Arial,sans-serif">
-<header style="padding:13px 15px;background:#1c1b2b;display:flex;align-items:center;justify-content:space-between"><div><b>✦ Banggus AI</b><div style="font-size:11px;color:#aaa">Asisten AI Banggus</div></div><button onclick="BanggusAI.toggle()" aria-label="Tutup" style="background:none;color:white;border:0;font-size:22px">×</button></header>
-<div style="padding:8px 12px;display:flex;gap:8px;align-items:center;border-bottom:1px solid #333"><select id="banggus-ai-model" style="flex:1;min-width:0;background:#242438;color:white;border:1px solid #45435a;border-radius:8px;padding:7px"></select><span id="banggus-ai-quota" style="font-size:11px;color:#bdb5ff;white-space:nowrap"></span></div>
-<div id="banggus-ai-messages" style="padding:12px;overflow:auto;flex:1;min-height:0;overflow-wrap:anywhere"><div style="background:#242438;padding:11px;border-radius:12px;max-width:90%">Halo! Saya asisten AI Banggus. Ada yang bisa dibantu?</div></div>
-<div id="banggus-ai-admin" style="display:none;padding:12px;border-top:1px solid #333;gap:9px;flex-wrap:wrap;overflow:auto;max-height:42dvh;background:#171725">
-<div style="width:100%;display:flex;align-items:center;justify-content:space-between"><b style="font-size:13px">Kontrol AI Banggus</b><label style="font-size:11px;display:flex;gap:6px;align-items:center"><input id="banggus-ai-enabled" type="checkbox"> AI Aktif</label></div>
-<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%">
-<label style="font-size:11px">Limit gratis / hari<input id="banggus-ai-limit" type="number" min="1" max="500" style="display:block;width:100%;padding:7px;background:#242438;color:white;border:1px solid #45435a;border-radius:7px"></label>
-<label style="font-size:11px">Biaya perpanjangan<input id="banggus-ai-cost" type="number" min="1" style="display:block;width:100%;padding:7px;background:#242438;color:white;border:1px solid #45435a;border-radius:7px"></label>
-<label style="font-size:11px">Durasi perpanjangan (jam)<input id="banggus-ai-hours" type="number" min="1" max="720" style="display:block;width:100%;padding:7px;background:#242438;color:white;border:1px solid #45435a;border-radius:7px"></label>
-<label style="font-size:11px">Level user biasa<select id="banggus-free-level" style="display:block;width:100%;padding:7px"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
-<label style="font-size:11px">Level VIP<select id="banggus-vip-level" style="display:block;width:100%;padding:7px"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
-</div>
-<div style="width:100%;display:flex;align-items:center;justify-content:space-between"><b style="font-size:12px">Daftar model AI</b><button type="button" onclick="BanggusAI.addModel()" style="padding:6px 9px;border-radius:7px;background:#38305f;color:white;border:1px solid #6251a4">＋ Tambah model</button></div>
-<div id="banggus-ai-model-editor" style="width:100%;display:grid;gap:8px"></div>
-<button onclick="BanggusAI.saveAdmin()" style="padding:9px 13px;border:0;border-radius:8px;background:#7257ff;color:white;font-weight:700">Simpan pengaturan AI</button>
-</div>
-<div style="padding:10px;border-top:1px solid #333;display:flex;gap:7px;align-items:flex-end"><label title="Lampirkan foto atau file" style="cursor:pointer;padding:9px;background:#29283b;border-radius:9px">＋<input id="banggus-ai-file" type="file" accept="image/*,.txt,.pdf" style="display:none" onchange="BanggusAI.fileChanged(this)"></label><textarea id="banggus-ai-input" rows="1" placeholder="Tulis pesan ke Banggus..." style="resize:vertical;max-height:110px;min-width:0;flex:1;background:#242438;color:white;border:1px solid #45435a;border-radius:10px;padding:10px;font:inherit"></textarea><button id="banggus-ai-send" onclick="BanggusAI.send()" style="padding:10px 13px;border:0;border-radius:10px;background:#7257ff;color:white;font-weight:700">Kirim</button></div>
-<div style="padding:0 12px 10px;display:flex;justify-content:space-between;gap:8px"><small id="banggus-ai-file-name" style="color:#aaa;overflow:hidden;text-overflow:ellipsis"></small><button onclick="BanggusAI.extend()" style="border:0;background:none;color:#c3baff;font-size:11px">Perpanjang AI (20 request)</button></div>
-</section>
-<style>
-#banggus-ai-panel{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
-#banggus-ai-panel>*{min-width:0}
-#banggus-ai-messages{overscroll-behavior:contain}
-#banggus-ai-admin select,#banggus-ai-admin input{background:#242438;color:white;border:1px solid #555;border-radius:6px;padding:7px;max-width:100%}
-#banggus-ai-messages a{color:#bdb5ff;text-decoration:underline}
-.banggus-model-card{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:10px;background:#222235;border:1px solid #41405a;border-radius:9px}
-.banggus-model-card label{font-size:10px;color:#c9c7d9;min-width:0}
-.banggus-model-card input:not([type="checkbox"]),.banggus-model-card select{display:block;width:100%;margin-top:3px}
-.banggus-model-card .model-flags{grid-column:1/-1;display:flex;gap:14px;flex-wrap:wrap}
-@media(min-width:760px){#banggus-ai-panel{padding:18px 10vw}#banggus-ai-panel>header,#banggus-ai-panel>#banggus-ai-admin,#banggus-ai-panel>#banggus-ai-messages,#banggus-ai-panel>div{width:100%;max-width:1100px;margin-left:auto;margin-right:auto}}
-@media(max-width:480px){#banggus-ai-panel{width:100vw!important;height:100dvh!important;max-height:100dvh!important}#banggus-ai-messages{padding:10px!important}#banggus-ai-admin{max-height:38dvh!important}.banggus-model-card{grid-template-columns:1fr 1fr}}
-</style>
-<script>
-(function(){
- const state={file:null,history:[],settings:null};
- function auth(){return {username:localStorage.getItem('savedUsername')||'',token:localStorage.getItem('authToken')||''};}
- function el(id){return document.getElementById(id);}
- function add(role,content,file){const wrap=document.createElement('div');wrap.style.cssText='margin:8px 0;padding:10px 12px;border-radius:12px;max-width:94%;white-space:pre-wrap;overflow-wrap:anywhere;'+(role==='user'?'margin-left:auto;background:#493c83':'background:#242438');wrap.textContent=content;el('banggus-ai-messages').appendChild(wrap);if(file&&file.url){const a=document.createElement('a');a.href=file.url;a.download=file.name;a.textContent='⬇ Download '+file.name;a.style.cssText='display:block;margin:6px 0 10px 8px;color:#c3baff';el('banggus-ai-messages').appendChild(a);}el('banggus-ai-messages').scrollTop=el('banggus-ai-messages').scrollHeight;}
- async function post(url,data){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...auth(),...data})});const d=await r.json();if(!r.ok)throw new Error(d.message||'Permintaan gagal');return d;}
- async function load(){
-   try{
-    const a=auth(),r=await fetch('/api/banggus-ai/settings?username='+encodeURIComponent(a.username),{headers:{'X-Token':a.token}}),d=await r.json();
-    if(!r.ok)throw new Error(d.message);
-    state.settings=d;el('banggus-ai-model').innerHTML='';
-    (d.models||[]).forEach(m=>{const o=document.createElement('option');o.value=m.id;o.textContent=m.name;el('banggus-ai-model').appendChild(o);});
-    el('banggus-ai-quota').textContent=d.vip?'VIP • Tanpa batas':('AI '+d.used+'/'+d.limit);
-    if(typeof isAdminUser!=='undefined'&&isAdminUser){
-     el('nav-banggus-ai-admin').classList.remove('hide');
-     el('banggus-ai-admin').style.display='flex';
-     const ar=await fetch('/api/banggus-ai/admin-settings?username='+encodeURIComponent(a.username),{headers:{'X-Token':a.token}}),ad=await ar.json();
-     if(ad.success){
-      state.adminSettings=ad.settings;
-      el('banggus-ai-enabled').checked=ad.settings.enabled!==false;
-      el('banggus-ai-limit').value=ad.settings.freeDailyLimit||20;
-      el('banggus-ai-cost').value=ad.settings.extensionCost||20;
-      el('banggus-ai-hours').value=ad.settings.extensionHours||24;
-      el('banggus-free-level').value=ad.settings.freeLevel||'medium';
-      el('banggus-vip-level').value=ad.settings.vipLevel||'high';
-      renderAdminModels(ad.settings.models||[]);
-     }
-    }
-   }catch(e){el('banggus-ai-quota').textContent='Login untuk menggunakan';}
-  }
-  function renderAdminModels(models){
-   const root=el('banggus-ai-model-editor');root.innerHTML='';
-   (models||[]).forEach((m,index)=>{
-    const card=document.createElement('div');card.className='banggus-model-card';card.dataset.index=String(index);
-    const field=(label,key,type='text',value='')=>{const wrap=document.createElement('label');wrap.textContent=label;const input=document.createElement(type==='select'?'select':'input');if(type!=='select')input.type=type;input.dataset.field=key;if(type==='select'){[['low','Rendah'],['medium','Sedang'],['high','Tinggi']].forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;input.appendChild(o);});}input.value=value==null?'':String(value);wrap.appendChild(input);return wrap;};
-    card.appendChild(field('ID Model','id','text',m.id));
-    card.appendChild(field('Nama model','name','text',m.name));
-    card.appendChild(field('Provider model','providerModel','text',m.providerModel));
-    card.appendChild(field('Level','level','select',m.level||'medium'));
-    card.appendChild(field('Kecepatan','speed','text',m.speed||'normal'));
-    const flags=document.createElement('div');flags.className='model-flags';
-    [['vipOnly','Khusus VIP',!!m.vipOnly],['active','Aktif',m.active!==false]].forEach(([key,label,checked])=>{const l=document.createElement('label');const c=document.createElement('input');c.type='checkbox';c.dataset.field=key;c.checked=checked;l.appendChild(c);l.append(' '+label);flags.appendChild(l);});
-    const remove=document.createElement('button');remove.type='button';remove.textContent='Hapus model';remove.style.cssText='padding:7px;border:1px solid #75444d;border-radius:7px;background:#40252d;color:#ffd7dc';remove.onclick=()=>card.remove();flags.appendChild(remove);
-    card.appendChild(flags);root.appendChild(card);
-   });
-  }
-  async function fileToPayload(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve({name:file.name,type:file.type,data:String(reader.result)});reader.onerror=reject;reader.readAsDataURL(file);});}
- window.BanggusAI={
-   toggle(){const p=el('banggus-ai-panel');p.style.display=p.style.display==='flex'?'none':'flex';if(p.style.display==='flex')load();},
-   open(){const drawer=el('nav-drawer');if(drawer&&drawer.classList.contains('open'))toggleMenu();document.querySelectorAll('.nav-link').forEach(n=>n.classList.remove('active'));const nav=el('nav-drawer').querySelector('[data-nav="banggusai"]');if(nav)nav.classList.add('active');el('banggus-ai-panel').style.display='flex';load();},
-   openAdmin(){if(typeof isAdminUser==='undefined'||!isAdminUser)return;this.open();setTimeout(()=>{el('banggus-ai-admin').scrollIntoView({behavior:'smooth',block:'nearest'});},250);},
-   addModel(){const models=Array.from(el('banggus-ai-model-editor').querySelectorAll('.banggus-model-card')).map(card=>{const o={};card.querySelectorAll('[data-field]').forEach(x=>o[x.dataset.field]=x.type==='checkbox'?x.checked:x.value);return o;});let id='banggus-model-baru',n=2;while(models.some(m=>m.id===id)){id='banggus-model-baru-'+n++;}models.push({id,name:'Model AI Baru',providerModel:'standard',level:'medium',speed:'normal',vipOnly:false,active:true});renderAdminModels(models);},
-   fileChanged(input){const f=input.files&&input.files[0];state.file=f||null;el('banggus-ai-file-name').textContent=f?f.name:'';},
-   async send(){const input=el('banggus-ai-input'),message=input.value.trim(),file=state.file;if(!message&&!file)return;const btn=el('banggus-ai-send');btn.disabled=true;btn.textContent='...';add('user',message||('Lampiran: '+file.name));input.value='';try{const payload={message,model:el('banggus-ai-model').value,history:state.history};if(file)payload.file=await fileToPayload(file);const d=await post('/api/banggus-ai/chat',payload);add('assistant',d.response,d.file);state.history.push({role:'user',content:message||'Periksa lampiran'},{role:'assistant',content:d.response});state.history=state.history.slice(-12);state.file=null;el('banggus-ai-file').value='';el('banggus-ai-file-name').textContent='';await load();}catch(e){add('assistant','Maaf, '+e.message);}finally{btn.disabled=false;btn.textContent='Kirim';}},
-   async extend(){try{const d=await post('/api/banggus-ai/extend',{});add('assistant',d.message);await load();}catch(e){add('assistant',e.message);}},
-   async saveAdmin(){
-    try{
-     const current={...(state.adminSettings||{})};
-     current.enabled=el('banggus-ai-enabled').checked;
-     current.freeDailyLimit=Number(el('banggus-ai-limit').value)||20;
-     current.extensionCost=Number(el('banggus-ai-cost').value)||20;
-     current.extensionHours=Number(el('banggus-ai-hours').value)||24;
-     current.freeLevel=el('banggus-free-level').value;current.vipLevel=el('banggus-vip-level').value;
-     current.models=Array.from(el('banggus-ai-model-editor').querySelectorAll('.banggus-model-card')).map(card=>{const m={};card.querySelectorAll('[data-field]').forEach(x=>m[x.dataset.field]=x.type==='checkbox'?x.checked:x.value);return m;});
-     if(!current.models.length)throw new Error('Minimal harus ada satu model AI.');
-     const ids=current.models.map(m=>String(m.id||'').trim());
-     if(ids.some((id,i)=>!id||ids.indexOf(id)!==i))throw new Error('ID model wajib diisi dan tidak boleh duplikat.');
-     if(current.models.some(m=>!String(m.name||'').trim()||!String(m.providerModel||'').trim()))throw new Error('Nama dan provider model wajib diisi.');
-     const d=await post('/api/banggus-ai/admin-settings',{settings:current});state.adminSettings=d.settings;add('assistant','Pengaturan AI berhasil disimpan.');await load();
-    }catch(e){add('assistant','Gagal menyimpan: '+e.message);}
-   }
-  };
-  el('banggus-ai-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();BanggusAI.send();}});
-})();
-</script>
-
+${BANGGUS_AI_UI}
 </body>
 </html>`;
 
@@ -6042,6 +6448,15 @@ const BANGGUS_AI_DEFAULTS = {
 };
 const BANGGUS_FILES_DIR = path.join(os.tmpdir(), 'banggus-ai-files');
 if (!fs.existsSync(BANGGUS_FILES_DIR)) fs.mkdirSync(BANGGUS_FILES_DIR, { recursive: true });
+setInterval(() => {
+  try {
+    const now = Date.now();
+    for (const f of fs.readdirSync(BANGGUS_FILES_DIR)) {
+      const fp = path.join(BANGGUS_FILES_DIR, f);
+      try { if (now - fs.statSync(fp).mtimeMs > 60 * 60 * 1000) fs.unlinkSync(fp); } catch (e) {}
+    }
+  } catch (e) {}
+}, 30 * 60 * 1000).unref();
 
 async function getBanggusAiSettings() {
   const snap = await get(child(ref(db), 'settings/banggusAI'));
@@ -6090,10 +6505,10 @@ async function banggusAuth(body) {
 function banggusDataUrl(file) {
   if (!file || typeof file.data !== 'string') return null;
   const raw = file.data.replace(/^data:[^,]+,/, '');
-  if (raw.length > 8 * 1024 * 1024) throw new Error('File terlalu besar (maksimal 6 MB).');
+  if (raw.length > 3 * 1024 * 1024) throw safeErr('File terlalu besar (maksimal 2 MB).');
   const buf = Buffer.from(raw, 'base64');
   const type = String(file.type || 'application/octet-stream').toLowerCase();
-  if (!/^(image\/(png|jpeg|webp|gif)|text\/plain|application\/pdf)$/.test(type)) throw new Error('Format lampiran belum didukung.');
+  if (!/^(image\/(png|jpeg|webp|gif)|text\/plain|application\/pdf)$/.test(type)) throw safeErr('Format lampiran belum didukung.');
   return { data: raw, type, name: String(file.name || 'lampiran').replace(/[^\w.\-]/g,'_').slice(0,100), buffer: buf };
 }
 const BANGGUS_DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -6130,26 +6545,43 @@ async function deepaiChat(prompt, options = {}) {
   const chatStyle = options.chatStyle || 'chat';
   const userAgent = options.userAgent || BANGGUS_DEFAULT_UA;
   const history = Array.isArray(options.history) ? options.history : [{ role: 'user', content: prompt }];
-  const apiKey = generateApiKey(userAgent);
-  const form = new FormData();
-  form.append('chat_style', chatStyle);
-  form.append('language', options.language || 'id');
-  form.append('chatHistory', JSON.stringify(history));
-  form.append('model', model);
-  form.append('session_uuid', options.sessionUuid || crypto.randomUUID());
-  form.append('hacker_is_stinky', 'very_stinky');
-  const response = await fetch('https://api.deepai.org/hacking_is_a_serious_crime', {
-    method: 'POST',
-    headers: { 'api-key': apiKey, 'User-Agent': userAgent, Origin: 'https://deepai.org', Referer: 'https://deepai.org/chat' },
-    body: form
-  });
-  const responseText = await response.text();
-  if (!response.ok) throw new Error(`DeepAI HTTP ${response.status}: ${responseText.slice(0, 300)}`);
-  return { status: true, creator: 'Banggus', model, prompt, response: responseText.trim() };
+  const sessionUuid = options.sessionUuid || crypto.randomUUID();
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const form = new FormData();
+      form.append('chat_style', chatStyle);
+      form.append('language', options.language || 'id');
+      form.append('chatHistory', JSON.stringify(history));
+      form.append('model', model);
+      form.append('session_uuid', sessionUuid);
+      form.append('hacker_is_stinky', 'very_stinky');
+      const response = await fetch('https://api.deepai.org/hacking_is_a_serious_crime', {
+        method: 'POST',
+        headers: { 'api-key': generateApiKey(userAgent), 'User-Agent': userAgent, Origin: 'https://deepai.org', Referer: 'https://deepai.org/chat' },
+        body: form,
+        signal: AbortSignal.timeout(60000)
+      });
+      const responseText = await response.text();
+      if (!response.ok) {
+        lastErr = new Error('DeepAI HTTP ' + response.status + ': ' + responseText.slice(0, 300));
+        if (response.status >= 500 || response.status === 429) { await new Promise(r => setTimeout(r, 900)); continue; }
+        break;
+      }
+      const text = responseText.trim();
+      if (!text) { lastErr = new Error('DeepAI mengembalikan respons kosong'); continue; }
+      return { status: true, creator: 'Banggus', model, prompt, response: text };
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await new Promise(r => setTimeout(r, 700));
+    }
+  }
+  console.error('[BANGGUS AI] Provider gagal:', lastErr && lastErr.message);
+  throw safeErr('Layanan AI sedang sibuk atau tidak merespons. Coba lagi sebentar lagi.');
 }
 async function banggusCallProvider(messages, modelName) {
   const result = await deepaiChat('', { model: modelName || 'standard', chatStyle: 'chat', language: 'id', history: messages });
-  if (!result.response) throw new Error('AI tidak memberikan jawaban.');
+  if (!result.response) throw safeErr('AI tidak memberikan jawaban.');
   return result.response;
 }
 
@@ -6194,16 +6626,17 @@ const server = http.createServer(async (req, res) => {
       const vip = !!user.isAdmin || (!!user.isVipAccount && Number(userRequestStats(user).remainingRequests) > 0);
       if (vip) return banggusJson(res, 200, {success:true,message:'Akun VIP tidak memerlukan perpanjangan.'});
       // Biaya 20 request diambil dari kuota request aplikasi (2 unit kuota, masing-masing 10 request).
-      const stats = userRequestStats(user);
-      if (Number(stats.remainingRequests) < cfg.extensionCost) return banggusJson(res, 400, {success:false,message:'Request tersisa tidak cukup. Perlu '+cfg.extensionCost+' request.'});
       await checkAndExpireBonusQuota(auth.username);
-      const fresh = await getUserFromDb(auth.username);
+      const fresh = (await getUserFromDb(auth.username)) || user;
+      const stats = userRequestStats(fresh);
+      if (Number(stats.remainingRequests) < cfg.extensionCost) return banggusJson(res, 400, {success:false,message:'Request tersisa tidak cukup. Perlu '+cfg.extensionCost+' request.'});
       fresh.activatedEmails = Array.isArray(fresh.activatedEmails) ? fresh.activatedEmails : [];
       const units = Math.ceil(cfg.extensionCost / 10);
       for (let i=0;i<units;i++) fresh.activatedEmails.push('banggus_ai_extend_'+Date.now()+'_'+i+'_'+crypto.randomBytes(3).toString('hex'));
       fresh.aiExtensionUntil = Math.max(Date.now(), Number(fresh.aiExtensionUntil || 0)) + cfg.extensionHours * 3600000;
+      if (fresh.activatedEmails.length >= (Number(fresh.baseQuota || BASE_QUOTA) + Number(fresh.bonusQuota || 0))) fresh.requestExhaustedAt = Date.now();
       await saveUserToDb(auth.username, fresh);
-      return banggusJson(res, 200, {success:true,message:'Akses AI diperpanjang '+cfg.extensionHours+' jam.',extensionUntil:fresh.aiExtensionUntil});
+      return banggusJson(res, 200, {success:true,message:'Akses AI diperpanjang '+cfg.extensionHours+' jam.',extensionUntil:fresh.aiExtensionUntil,quotaInfo:buildSessionPayload(auth.username, fresh)});
     }
     if (parsedUrl.pathname === '/api/banggus-ai/chat' && req.method === 'POST') {
       const body = JSON.parse((await readBody(req)) || '{}');
@@ -6222,16 +6655,16 @@ const server = http.createServer(async (req, res) => {
       const prompt = String(body.message || '').trim();
       if (!prompt && !body.file) return banggusJson(res, 400, {success:false,message:'Tulis pesan atau lampirkan file terlebih dahulu.'});
       if (prompt.length > 12000) return banggusJson(res, 400, {success:false,message:'Pesan terlalu panjang.'});
-      const attachment = body.file ? banggusDataUrl(body.file) : null;
+      let attachment = null;
+      try { attachment = body.file ? banggusDataUrl(body.file) : null; } catch (fe) { return banggusJson(res, 400, {success:false,message:publicErr(fe,'Lampiran tidak valid.')}); }
+      if (attachment && attachment.type !== 'text/plain') return banggusJson(res, 400, {success:false,message:'Saat ini AI hanya bisa membaca file teks (.txt, .md, .json, dll). Gambar dan PDF belum didukung.'});
       const tierLevel = vip ? cfg.vipLevel : cfg.freeLevel; const levels = ['low','medium','high']; const effectiveLevel = levels[Math.min(levels.indexOf(tierLevel), levels.indexOf(model.level || 'medium'))] || 'medium'; const systemPrompt = 'Nama kamu Banggus, asisten AI Banggus. Jika ditanya siapa kamu, jawab: "Halo juga, saya asisten AI Banggus, ada yang bisa dibantu?" Selalu gunakan bahasa Indonesia kecuali diminta lain. '+banggusLevelGuide(effectiveLevel)+' Jangan mengaku telah membuat atau melampirkan file jika belum benar-benar tersedia.';
       const history = Array.isArray(body.history) ? body.history.slice(-12).filter(m=>['user','assistant'].includes(m.role)).map(m=>({role:m.role,content:String(m.content||'').slice(0,5000)})) : [];
       let userContent = prompt || 'Tolong periksa lampiran ini.';
-      if (attachment && attachment.type.startsWith('image/')) {
-        userContent = [{type:'text',text:userContent},{type:'image_url',image_url:{url:'data:'+attachment.type+';base64,'+attachment.data}}];
-      } else if (attachment) {
-        userContent += '\n\nLampiran '+attachment.name+' ('+attachment.type+'). Isi teks lampiran: '+(attachment.type==='text/plain'?attachment.buffer.toString('utf8').slice(0,12000):'Lampiran PDF diterima, tetapi ekstraksi PDF belum diaktifkan pada server ini.');
-      }
-      const answer = await banggusCallProvider([{role:'system',content:systemPrompt},...history,{role:'user',content:userContent}],model.providerModel);
+      if (attachment) userContent += '\n\nLampiran ' + attachment.name + ' (maksimal 12.000 karakter pertama dibaca):\n' + attachment.buffer.toString('utf8').slice(0, 12000);
+      let answer;
+      try { answer = await banggusCallProvider([{role:'system',content:systemPrompt},...history,{role:'user',content:userContent}],model.providerModel); }
+      catch (pe) { return banggusJson(res, 502, {success:false,message:publicErr(pe,'Layanan AI sedang bermasalah. Coba lagi nanti.')}); }
       if (!vip && !extensionActive) {
         user.aiUsageDay = day; user.aiUsageCount = used + 1; await saveUserToDb(auth.username,user);
       }
