@@ -472,6 +472,31 @@ async function aiGetCatalog(force) {
   return { settings: settings, catalog: catalog, removed: removed, source: list.source, error: list.error };
 }
 
+// Pulihkan model yang dihapus. ids = daftar ID tertentu, atau null untuk memulihkan semuanya.
+// Model manual yang pengaturannya ikut terhapus dikembalikan sebagai model manual (khusus VIP, bisa diubah lalu disimpan).
+async function aiRestoreAndGetCatalog(ids) {
+  const before = (await aiGetCatalog(false)).removed.map(r => r.id);
+  const target = ids ? ids.filter(id => before.indexOf(id) !== -1) : before;
+  if (target.length) {
+    const only = new Set(target);
+    aiCheckRetryAt.clear();
+    await aiUpdateHealth(h => h.forEach((reason, id) => { if (reason && only.has(id)) h.delete(id); }));
+  }
+  let data = await aiGetCatalog(true);
+  const have = new Set(data.catalog.map(m => m.id));
+  const missing = target.filter(id => !have.has(id));
+  if (missing.length) {
+    const cur = await aiGetModelSettings();
+    const known = new Set(cur.models.map(m => m.id));
+    const add = missing.filter(id => !known.has(id)).map(id => ({ id: id, enabled: true, vipOnly: true, custom: true, label: '' }));
+    if (add.length) {
+      await aiSaveModelSettings(Object.assign({}, cur, { models: add.concat(cur.models) }));
+      data = await aiGetCatalog(false);
+    }
+  }
+  return data;
+}
+
 function aiDefaultModelFor(data, userObj) {
   const premium = aiIsUnlimited(userObj);
   const usable = data.catalog.filter(m => m.enabled && (!m.vipOnly || premium));
@@ -2604,12 +2629,59 @@ function aiClientScript() {
       showToast(data.message, data.success ? 'success' : 'error', 4500);
       if (data.result === 'broken') {
         var gone = adminData.models.splice(i, 1)[0];
-        adminData.removed = (adminData.removed || []).concat({ id: gone.id, reason: data.message.split(': ').pop() });
+        adminData.removed = (adminData.removed || []).filter(function(r) { return r.id !== gone.id; }).concat({ id: gone.id, reason: data.message.split(': ').pop() });
       }
-      readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+      readForm(); renderDefaultOptions(); window.aiAdminRenderList(); window.aiAdminRenderRemoved();
       return;
     } catch (e) { showToast('Tes gagal', 'error'); }
     btn.disabled = false; btn.textContent = 'Tes';
+  };
+  // ---------- Pulihkan model yang dihapus ----------
+  window.aiAdminRenderRemoved = function() {
+    var wrap = el('aiadm-removed-wrap');
+    if (!wrap) return;
+    var list = (adminData && adminData.removed) || [];
+    wrap.style.display = list.length ? '' : 'none';
+    el('aiadm-removed-count').textContent = String(list.length);
+    el('aiadm-removed').innerHTML = list.map(function(r, i) {
+      return '<div class=\"aiadm-row\"><div class=\"aiadm-id\">' + esc(r.id) + '</div>'
+        + '<div style=\"font-size:10.5px;color:var(--text-2);overflow-wrap:anywhere;\">Alasan: ' + esc(r.reason || 'dihapus admin') + '</div>'
+        + '<div class=\"aiadm-opts\"><button type=\"button\" class=\"btn btn-ghost btn-xs\" onclick=\"aiAdminRestore(' + i + ',this)\">Pulihkan</button></div></div>';
+    }).join('');
+  };
+  // Gabungkan hasil pemulihan tanpa menghapus perubahan yang belum disimpan di daftar.
+  function mergeRestored(data) {
+    readForm();
+    var have = {};
+    adminData.models.forEach(function(m) { have[m.id] = true; });
+    data.models.forEach(function(m) { if (!have[m.id]) adminData.models.push(m); });
+    adminData.models.sort(function(a, b) { return b.id.localeCompare(a.id, 'en', { numeric: true }); });
+    adminData.removed = data.removed || [];
+    renderDefaultOptions(); window.aiAdminRenderList(); window.aiAdminRenderRemoved();
+  }
+  async function postRestore(body) {
+    var res = await fetch('/api/admin/ai-models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ username: loggedInUsername, token: token() }, body)) });
+    var data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal memulihkan');
+    return data;
+  }
+  window.aiAdminRestore = async function(i, btn) {
+    var r = adminData && adminData.removed && adminData.removed[i];
+    if (!r) return;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+      mergeRestored(await postRestore({ restoreModel: r.id }));
+      showToast('Model ' + r.id + ' dipulihkan. Tekan Simpan jika mengubah pengaturannya.', 'success', 5000);
+    } catch (e) { showToast(e.message, 'error', 4500); btn.disabled = false; btn.textContent = 'Pulihkan'; }
+  };
+  window.aiAdminRestoreAll = async function(btn) {
+    if (!adminData || !(adminData.removed || []).length) return;
+    btn.disabled = true;
+    try {
+      mergeRestored(await postRestore({ restore: true }));
+      showToast('Semua model dipulihkan', 'success');
+    } catch (e) { showToast(e.message, 'error', 4500); }
+    btn.disabled = false;
   };
   window.aiAdminCheckAll = async function() {
     if (!adminData) return;
@@ -2630,18 +2702,19 @@ function aiClientScript() {
     showToast(count.ok + ' bisa dipakai, ' + count.broken + ' dihapus, ' + count.unknown + ' belum pasti', 'info', 6000);
     window.loadAdminAiModels(true);
   };
-  // Hapus permanen: model hilang dari daftar dan tidak muncul lagi walau API key masih menyediakannya.
+  // Hapus: model hilang dari daftar dan tidak muncul lagi walau API key masih menyediakannya. Bisa dipulihkan dari "Model dihapus".
   window.aiAdminDelete = async function(i, btn) {
     var m = adminData && adminData.models[i];
     if (!m) return;
-    if (!window.confirm('Hapus model ' + m.label + ' (' + m.id + ') secara permanen?')) return;
+    if (!window.confirm('Hapus model ' + m.label + ' (' + m.id + ')? Bisa dipulihkan lewat daftar Model dihapus.')) return;
     btn.disabled = true;
     try {
       var res = await fetch('/api/admin/ai-models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), deleteModel: m.id }) });
       var data = await res.json();
       if (!data.success) throw new Error(data.message || 'Gagal menghapus');
       adminData.models.splice(i, 1);
-      readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+      adminData.removed = (adminData.removed || []).filter(function(r) { return r.id !== m.id; }).concat({ id: m.id, reason: 'dihapus admin' });
+      readForm(); renderDefaultOptions(); window.aiAdminRenderList(); window.aiAdminRenderRemoved();
       showToast('Model ' + m.id + ' dihapus', 'success');
     } catch (e) { showToast(e.message, 'error', 4500); btn.disabled = false; }
   };
@@ -2656,6 +2729,7 @@ function aiClientScript() {
     el('aiadm-source').textContent = data.source === 'apikey' ? 'Daftar diambil langsung dari API key.' : 'Daftar dari API key gagal diambil (' + data.error + '). Yang tampil daftar cadangan; tekan Muat ulang atau tambah ID manual.';
     renderDefaultOptions();
     window.aiAdminRenderList();
+    window.aiAdminRenderRemoved();
   }
   window.loadAdminAiModels = async function(refresh) {
     if (!isAdminUser || !el('aiadm-list')) return;
@@ -3598,6 +3672,14 @@ const htmlTemplate = `<!DOCTYPE html>
         <button type="button" id="aiadm-check" class="btn btn-info btn-sm" onclick="aiAdminCheckAll()">Cek semua model</button>
         <div id="aiadm-count" style="font-size:10.5px;color:var(--text-2);"></div>
         <div id="aiadm-list" style="display:flex;flex-direction:column;gap:7px;max-height:60vh;overflow-y:auto;">Memuat...</div>
+        <details id="aiadm-removed-wrap" style="display:none;border:1px solid var(--line);border-radius:8px;padding:8px;">
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;">Model dihapus (<span id="aiadm-removed-count">0</span>)</summary>
+          <div style="display:flex;flex-direction:column;gap:7px;margin-top:8px;">
+            <div style="font-size:10.5px;color:var(--text-2);">Pulihkan model yang pernah dihapus. Model yang memang tidak bisa diakses API key akan terhapus lagi saat dicek otomatis.</div>
+            <div id="aiadm-removed" style="display:flex;flex-direction:column;gap:7px;max-height:40vh;overflow-y:auto;"></div>
+            <button type="button" class="btn btn-info btn-sm" onclick="aiAdminRestoreAll(this)">Pulihkan semua</button>
+          </div>
+        </details>
         <div style="display:flex;gap:6px;"><input id="aiadm-new" class="inp mono" placeholder="tambah ID model manual"><button type="button" class="btn btn-ghost btn-sm" style="width:auto;" onclick="aiAdminAdd()">Tambah</button></div>
         <button type="button" id="aiadm-save" class="btn" onclick="aiAdminSave()">Simpan pengaturan model</button>
       </div>
@@ -7679,9 +7761,14 @@ const server = http.createServer(async (req, res) => {
         const r = await aiCheckModel(model);
         return jsonResponse(res, 200, { success: r.result === 'ok', result: r.result, message: model + ': ' + r.message });
       }
-      if (p.restore) {
-        await aiRestoreRemovedModels();
-        const restored = await aiGetCatalog(true);
+      if (p.restore || p.restoreModel !== undefined) {
+        let ids = null;
+        if (p.restoreModel !== undefined) {
+          const id = String(p.restoreModel || '');
+          if (!aiValidModelId(id)) return jsonResponse(res, 400, { success:false, message:'ID model tidak valid.' });
+          ids = [id];
+        }
+        const restored = await aiRestoreAndGetCatalog(ids);
         return jsonResponse(res, 200, { success:true, settings: restored.settings, models: restored.catalog, removed: restored.removed, source: restored.source, error: restored.error });
       }
       if (p.deleteModel !== undefined) {
