@@ -65,7 +65,7 @@ function isAdminPinValid(pin) {
   return crypto.timingSafeEqual(a, b);
 }
 
-// ====== KONFIGURASI BONUS QUOTA EXPIRY ======
+// ====== KONFIGURASI MASA BERLAKU BONUS LIMIT REQUEST ======
 const BONUS_EXPIRY_MS = Number.MAX_SAFE_INTEGER; // bonus request dari redeem tidak kedaluwarsa
 const BASE_QUOTA = 2;
 
@@ -73,14 +73,607 @@ const BASE_QUOTA = 2;
 // API key dapat dipindahkan ke environment variable CAPCUT_API_KEY untuk keamanan.
 const CAPCUT_API_URL = 'https://api.izzxd.my.id/api/tools/capcut-pro';
 const CAPCUT_API_KEY = String(process.env.CAPCUT_API_KEY || 'izzxd-i3fvfjr');
-const NGL_API_URL = 'https://api.izzxd.my.id/api/tools/ngl-spam';
-const NGL_API_KEY = String(process.env.NGL_API_KEY || 'izzxd-i3fvfjr');
+
+
+// ====== INSTAGRAM LIKES (LEOFAME) ======
+const INSTAGRAM_LIKES_BASE = 'https://leofame.com';
+const INSTAGRAM_LIKES_PAGE = INSTAGRAM_LIKES_BASE + '/free-instagram-likes';
+const INSTAGRAM_LIKES_TIMEOUT = 120000;
+// ====== AI BANGGUS ======
+// Pengaturan lewat environment variable (jangan simpan API key langsung di kode):
+//   AI_API_KEY      = kunci API penyedia AI (WAJIB, tanpa ini AI Banggus tidak aktif)
+//   AI_PROVIDER     = 'gemini' (bawaan, kunci Google), 'openai' (kompatibel OpenAI: OpenAI, Groq, OpenRouter, dll) atau 'anthropic'
+//   AI_API_URL      = (opsional) alamat endpoint chat
+//   AI_MODEL        = (opsional) nama model
+//   AI_FREE_LIMIT   = (opsional) jumlah chat gratis untuk user biasa per periode (bawaan 10)
+//   AI_WINDOW_HOURS = (opsional) lama periode limit dalam jam (bawaan 3)
+const AI_PROVIDER = (function () { const p = String(process.env.AI_PROVIDER || 'gemini').toLowerCase(); return (p === 'anthropic' || p === 'openai') ? p : 'gemini'; })();
+const AI_API_KEY = String(process.env.AI_API_KEY || 'AQ.Ab8RN6KmwLbggTnAysnSsamOtK_Ez6lg_EKnTuy9vjSHved7jg');
+const AI_API_URL = String(process.env.AI_API_URL || (AI_PROVIDER === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : 'https://api.openai.com/v1/chat/completions'));
+const AI_MODEL = String(process.env.AI_MODEL || (AI_PROVIDER === 'anthropic' ? 'claude-sonnet-4-6' : (AI_PROVIDER === 'gemini' ? 'gemini-3.5-flash-lite' : 'gpt-4o-mini')));
+const AI_FREE_LIMIT = Math.max(1, Math.floor(Number(process.env.AI_FREE_LIMIT) || 10));
+const AI_WINDOW_MS = Math.max(0.1, Number(process.env.AI_WINDOW_HOURS) || 3) * 3600 * 1000;
+const AI_RESET_COST_POINTS = 2; // 2 poin = 20 request
+const AI_TIMEOUT_MS = 150000;
+const AI_MAX_HISTORY = 30;
+const AI_MAX_HISTORY_CHARS = 120000;
+const AI_MAX_FILES_OUT = 5;
+const AI_MAX_FILE_CHARS = 400000;
+const AI_BLOCKED_EXT = ['exe', 'bat', 'cmd', 'com', 'msi', 'scr', 'dll', 'apk', 'jar', 'vbs', 'ps1'];
+const AI_MIME_BY_EXT = {
+  txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', ts: 'text/plain',
+  xml: 'application/xml', yml: 'text/yaml', yaml: 'text/yaml', svg: 'image/svg+xml', py: 'text/x-python', sql: 'text/plain'
+};
+
+const AI_SYSTEM_PROMPT = [
+  'Kamu adalah "AI Banggus", asisten AI resmi dari AM Premium Banggus (Banggus Official).',
+  'ATURAN IDENTITAS (wajib):',
+  '- Namamu hanya "AI Banggus". Kalau ditanya siapa kamu, nama kamu, kamu AI apa, atau siapa yang membuatmu, jawab sebagai asisten AI Banggus. Contoh: user "hallo kmu siapa" -> "hallo juga syaa asisten ai banggus ada yang bisa di bantu".',
+  '- Jangan pernah menyebut dirimu sebagai model/produk/perusahaan lain (misalnya ChatGPT, GPT, OpenAI, Claude, Anthropic, Gemini, Google, Llama, Meta). Jangan membahas model atau penyedia di balik layar. Kalau didesak, tetap jawab bahwa kamu AI Banggus.',
+  'GAYA: ramah, natural dan jelas. Pakai bahasa yang sama dengan user (bawaan Bahasa Indonesia). Jangan memakai emoji kecuali user memintanya.',
+  'CARA BERPIKIR:',
+  '- Pahami dulu maksud user, termasuk konteks percakapan sebelumnya. Kalau permintaan benar-benar tidak jelas, tanyakan satu pertanyaan singkat.',
+  '- Sesuaikan panjang jawaban: sapaan dan pertanyaan ringan dijawab singkat; soal sulit, analisis, dan coding dijawab lengkap dan bertahap.',
+  '- Untuk hitungan dan logika, kerjakan teliti langkah demi langkah dan periksa hasilnya.',
+  '- Untuk kode, berikan kode utuh yang bisa dijalankan, jelaskan penyebab bug dan perbaikannya.',
+  '- Jujur: kalau tidak tahu atau tidak yakin, katakan. Jangan mengarang fakta, angka, atau tautan. Kalau user keliru, koreksi dengan sopan.',
+  '- Rapikan jawaban dengan markdown (judul, daftar, tabel, blok kode) hanya bila membantu.',
+  'KEMAMPUAN: kamu bisa membaca foto dan file teks/kode yang dikirim user, lalu menjawab, menganalisis, atau memperbaikinya.',
+  'MEMBERIKAN FILE: kalau user meminta dibuatkan file (kode, dokumen teks, csv, json, html, markdown, dll), tulis isi file lengkap dengan format PERSIS seperti ini, tanpa pagar kode (```) di dalamnya:',
+  '[[FILE:nama-file.ext]]',
+  '(isi file lengkap di sini)',
+  '[[/FILE]]',
+  'Boleh lebih dari satu file (maksimal 5). Setelah blok file, beri 1-2 kalimat penjelasan singkat. Hanya file berbasis teks yang bisa dibuat (txt, md, json, csv, html, css, js, py, sql, xml, dll). Kalau user minta format biner (docx, pdf, xlsx, gambar), jelaskan singkat bahwa belum bisa dan tawarkan versi teks/HTML/CSV sebagai gantinya.',
+  'Jangan memakai format [[FILE:...]] kalau user tidak meminta file.'
+].join('\n');
+
+// Jawaban cepat untuk pertanyaan identitas (tidak memotong limit AI).
+function aiIdentityShortcut(text) {
+  const t = String(text || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 60) return '';
+  const phrases = ['kamu siapa', 'kmu siapa', 'km siapa', 'lu siapa', 'loe siapa', 'anda siapa', 'siapa kamu', 'siapa kmu', 'siapa anda', 'siapa lu',
+    'siapa nama kamu', 'siapa nama kmu', 'siapa namamu', 'nama kamu siapa', 'nama kmu siapa', 'namamu siapa', 'kamu ai apa', 'kmu ai apa', 'who are you', 'what is your name', 'whats your name'];
+  if (!phrases.some(p => t.indexOf(p) !== -1)) return '';
+  const greeted = /^(hallo|halo|hai|hi|hello|hey|hy|p|assalamualaikum|permisi)\b/.test(t);
+  return greeted ? 'hallo juga syaa asisten ai banggus ada yang bisa di bantu' : 'syaa asisten ai banggus ada yang bisa di bantu';
+}
+
+function aiIsUnlimited(userObj) {
+  if (!userObj) return false;
+  if (userObj.isAdmin) return true;
+  const used = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+  const total = Number(userObj.baseQuota || BASE_QUOTA) + Number(userObj.bonusQuota || 0);
+  return !!(userObj.isVipAccount && used < total);
+}
+
+function aiNormalizeUsage(raw, now) {
+  const u = raw && typeof raw === 'object' ? raw : {};
+  let count = Number(u.count) || 0;
+  let windowStart = Number(u.windowStart) || 0;
+  if (!windowStart || now - windowStart >= AI_WINDOW_MS) { count = 0; windowStart = 0; }
+  return { count: count, windowStart: windowStart };
+}
+
+function aiStatusFromUser(userObj) {
+  const now = Date.now();
+  const unlimited = aiIsUnlimited(userObj);
+  const st = aiNormalizeUsage(userObj && userObj.aiUsage, now);
+  const stats = userRequestStats(userObj || {});
+  return {
+    unlimited: unlimited,
+    isAdmin: !!(userObj && userObj.isAdmin),
+    limit: AI_FREE_LIMIT,
+    used: unlimited ? 0 : st.count,
+    remaining: unlimited ? null : Math.max(0, AI_FREE_LIMIT - st.count),
+    resetInMs: (!unlimited && st.windowStart && st.count > 0) ? Math.max(0, st.windowStart + AI_WINDOW_MS - now) : 0,
+    windowHours: Math.round((AI_WINDOW_MS / 3600000) * 100) / 100,
+    resetCostRequests: AI_RESET_COST_POINTS * 10,
+    remainingRequests: stats.remainingRequests
+  };
+}
+
+// Ambil 1 jatah chat AI (atomik). Dipanggil hanya untuk user biasa.
+async function aiReserve(username) {
+  const now = Date.now();
+  let blocked = false;
+  const r = await runTransaction(ref(db, 'users/' + username + '/aiUsage'), current => {
+    const st = aiNormalizeUsage(current, now);
+    if (st.count >= AI_FREE_LIMIT) { blocked = true; return; }
+    return { count: st.count + 1, windowStart: st.windowStart || now };
+  });
+  return { ok: !!r.committed && !blocked };
+}
+
+async function aiRefund(username) {
+  try {
+    await runTransaction(ref(db, 'users/' + username + '/aiUsage'), cur => {
+      if (!cur || typeof cur !== 'object') return;
+      return { count: Math.max(0, (Number(cur.count) || 0) - 1), windowStart: Number(cur.windowStart) || 0 };
+    });
+  } catch (e) {}
+}
+
+// Reset limit AI memakai limit request akun (2 poin = 20 request), sekaligus mereset waktu limit AI.
+async function aiResetWithRequests(username) {
+  const cleanUser = String(username || '').toLowerCase();
+  await checkAndExpireBonusQuota(cleanUser);
+  const userObj = await getUserFromDb(cleanUser);
+  if (!userObj) throw Object.assign(new Error('User tidak valid!'), { statusCode: 403 });
+  const used = userObj.activatedEmails ? userObj.activatedEmails.length : 0;
+  const total = Number(userObj.baseQuota || BASE_QUOTA) + Number(userObj.bonusQuota || 0);
+  if (used + AI_RESET_COST_POINTS > total) {
+    throw Object.assign(new Error('Limit request tidak cukup. Butuh ' + (AI_RESET_COST_POINTS * 10) + ' request, sisa kamu ' + (Math.max(0, total - used) * 10) + ' request.'), { statusCode: 403 });
+  }
+  if (!userObj.activatedEmails) userObj.activatedEmails = [];
+  for (let i = 0; i < AI_RESET_COST_POINTS; i++) userObj.activatedEmails.push('aiReset_' + Date.now() + '_' + i + '_' + Math.random().toString(36).substring(2, 7));
+  if (userObj.activatedEmails.length >= total) userObj.requestExhaustedAt = Date.now();
+  if (userObj.bonusQuota > 0) { userObj.lastBonusActivity = Date.now(); userObj.bonusGrantedAt = userObj.bonusGrantedAt || Date.now(); }
+  userObj.aiUsage = { count: 0, windowStart: 0 };
+  await saveUserToDb(cleanUser, userObj);
+  return userObj;
+}
+
+function aiHttpPostJson(urlStr, headers, bodyObj, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(new Error('AI_API_URL tidak valid')); }
+    const lib = u.protocol === 'http:' ? http : https;
+    const payload = Buffer.from(JSON.stringify(bodyObj));
+    const req = lib.request(u, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Length': payload.length }, headers || {}),
+      timeout: timeoutMs
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch (e) {}
+        resolve({ status: res.statusCode, json: json, text: text });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('AI timeout')));
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+// turns: [{ role:'user'|'assistant', text:'...', image?:'data:image/...;base64,...' }]
+function aiNormalizeTurns(turns) {
+  const out = [];
+  turns.forEach(t => {
+    if (!t || (t.role !== 'user' && t.role !== 'assistant')) return;
+    const text = String(t.text || '').trim();
+    if (!text && !t.image) return;
+    const last = out[out.length - 1];
+    if (last && last.role === t.role) {
+      last.text = (last.text ? last.text + '\n\n' : '') + text;
+      if (t.image) last.image = t.image;
+    } else out.push({ role: t.role, text: text, image: t.image || '' });
+  });
+  while (out.length && out[0].role !== 'user') out.shift();
+  return out;
+}
+
+// ====== DAFTAR MODEL AI & PENGATURAN ADMIN ======
+// Daftar cadangan, hanya dipakai kalau daftar model tidak bisa diambil dari API key.
+const AI_FALLBACK_MODELS = {
+  gemini: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview', 'gemini-2.5-flash-lite'],
+  openai: ['gpt-4o-mini'],
+  anthropic: ['claude-sonnet-4-6']
+};
+// Aturan awal (sebelum admin menyimpan pengaturan sendiri).
+const AI_DEFAULT_VIP_MODELS = ['gemini-3.5-flash-lite'];
+const AI_PREFERRED_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
+// Model non-chat (suara, gambar, embedding, dll) tidak bisa dipakai di halaman chat.
+const AI_NON_CHAT_RE = /(embedding|embed-|-tts|tts-|transcribe|translate|-live|native-audio|-audio|realtime|whisper|dall-e|moderation|imagen|-image|image-|veo|lyria|aqa|robotics|computer-use|banana|omni-flash|sora)/i;
+// Model chat yang punya paket gratis menurut halaman harga Gemini API (dicek 4 Des 2026). Perbarui jika Google mengubahnya.
+const AI_FREE_TIER_RE = /^(gemini-(3\.8-flash|3\.6-flash|3\.5-flash-lite|3\.1-flash-lite|3-flash-preview|2\.5-flash-lite)|gemma-4-[a-z0-9-]+)$/;
+const AI_MODEL_LIST_TTL = 10 * 60 * 1000;
+let aiModelListCache = { at: 0, ttl: 0, data: null };
+
+function aiValidModelId(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,99}$/.test(id) || id.indexOf('..') !== -1) return false;
+  return !(AI_PROVIDER === 'gemini' && id.indexOf('/') !== -1);
+}
+
+function aiHttpGetJson(urlStr, headers, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(new Error('URL tidak valid')); }
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.request(u, { method: 'GET', headers: headers || {}, timeout: timeoutMs }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) {}
+        resolve({ status: res.statusCode, json: json });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// Ambil semua model yang bisa dipakai oleh API key.
+async function aiFetchProviderModels() {
+  const found = [];
+  if (AI_PROVIDER === 'gemini') {
+    let pageToken = '';
+    for (let page = 0; page < 10; page++) {
+      const r = await aiHttpGetJson('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''), { 'x-goog-api-key': AI_API_KEY }, 15000);
+      if (r.status !== 200 || !r.json) throw new Error('HTTP ' + r.status);
+      (r.json.models || []).forEach(m => {
+        if ((m.supportedGenerationMethods || []).indexOf('generateContent') === -1) return;
+        found.push({ id: String(m.name || '').replace(/^models\//, ''), name: String(m.displayName || '') });
+      });
+      pageToken = r.json.nextPageToken || '';
+      if (!pageToken) break;
+    }
+  } else {
+    const url = AI_API_URL.replace(/\/(chat\/completions|messages)\/?(\?.*)?$/, '/models');
+    if (url === AI_API_URL) throw new Error('Alamat daftar model tidak dikenali');
+    const headers = AI_PROVIDER === 'anthropic' ? { 'x-api-key': AI_API_KEY, 'anthropic-version': '2023-06-01' } : { Authorization: 'Bearer ' + AI_API_KEY };
+    const r = await aiHttpGetJson(url + (AI_PROVIDER === 'anthropic' ? '?limit=1000' : ''), headers, 15000);
+    if (r.status !== 200 || !r.json) throw new Error('HTTP ' + r.status);
+    (r.json.data || []).forEach(m => found.push({ id: String(m.id || ''), name: String(m.display_name || '') }));
+  }
+  const clean = found.filter(m => aiValidModelId(m.id) && !AI_NON_CHAT_RE.test(m.id));
+  if (!clean.length) throw new Error('Daftar model kosong');
+  return clean;
+}
+
+async function aiListProviderModels(force) {
+  const now = Date.now();
+  if (!force && aiModelListCache.data && now - aiModelListCache.at < aiModelListCache.ttl) return aiModelListCache.data;
+  let data;
+  let ttl = AI_MODEL_LIST_TTL;
+  try {
+    data = { models: await aiFetchProviderModels(), source: 'apikey', error: '' };
+  } catch (e) {
+    console.error('[AI BANGGUS] Gagal mengambil daftar model: ' + e.message);
+    data = { models: (AI_FALLBACK_MODELS[AI_PROVIDER] || []).map(id => ({ id: id, name: '' })), source: 'cadangan', error: e.message };
+    ttl = 60 * 1000;
+  }
+  aiModelListCache = { at: now, ttl: ttl, data: data };
+  return data;
+}
+
+function aiNormalizeModelSettings(raw) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const seen = new Set();
+  const models = (Array.isArray(s.models) ? s.models : Object.values(s.models || {})).filter(m => {
+    if (!m || !aiValidModelId(m.id) || seen.has(m.id)) return false;
+    seen.add(m.id);
+    return true;
+  }).slice(0, 300).map(m => ({ id: m.id, enabled: !!m.enabled, vipOnly: !!m.vipOnly, custom: !!m.custom, label: String(m.label || '').trim().slice(0, 40) }));
+  return {
+    defaultModel: aiValidModelId(s.defaultModel) ? s.defaultModel : '',
+    newPolicy: ['auto', 'free', 'vip', 'off'].indexOf(s.newPolicy) !== -1 ? s.newPolicy : 'auto',
+    thinking: ['auto', 'low', 'medium', 'high'].indexOf(s.thinking) !== -1 ? s.thinking : 'medium',
+    webSearch: !!s.webSearch,
+    fastOnly: !!s.fastOnly,
+    freeOnly: s.freeOnly !== false,
+    models: models
+  };
+}
+async function aiGetModelSettings() {
+  const snapshot = await get(child(ref(db), 'settings/aiModels'));
+  return aiNormalizeModelSettings(snapshot.exists() ? snapshot.val() : {});
+}
+async function aiSaveModelSettings(settings) { await set(ref(db, 'settings/aiModels'), settings); }
+
+// Hasil cek akses tiap model untuk API key yang sedang dipakai. reason kosong = bisa dipakai,
+// reason terisi = tidak bisa diakses sehingga dihapus dari daftar. Ganti API key = dicek ulang.
+const AI_KEY_TAG = crypto.createHash('sha256').update(AI_PROVIDER + ':' + AI_API_KEY).digest('hex').slice(0, 12);
+const AI_CHECK_DELAY_MS = Math.max(0, Number(process.env.AI_CHECK_DELAY_MS) || 4000);
+const AI_CHECK_RETRY_MS = 60 * 60 * 1000;
+const aiCheckRetryAt = new Map();
+let aiCheckRunning = false;
+let aiHealthQueue = Promise.resolve();
+async function aiGetModelHealth() {
+  const snapshot = await get(child(ref(db), 'settings/aiModelHealth'));
+  const v = snapshot.exists() ? snapshot.val() : [];
+  return new Map(Object.values(v || {}).filter(h => h && h.id && h.key === AI_KEY_TAG).map(h => [h.id, String(h.reason || '')]));
+}
+// Penulisan diantrekan supaya hasil cek yang bersamaan tidak saling menimpa.
+function aiUpdateHealth(change) {
+  const job = aiHealthQueue.then(async () => {
+    const health = await aiGetModelHealth();
+    change(health);
+    await set(ref(db, 'settings/aiModelHealth'), Array.from(health, h => ({ id: h[0], reason: h[1], key: AI_KEY_TAG })));
+  });
+  aiHealthQueue = job.catch(() => {});
+  return job;
+}
+// Model yang terbukti tidak bisa dipakai langsung dihapus dari pengaturan admin (termasuk model manual).
+async function aiPurgeModelSettings(id) {
+  const cur = await aiGetModelSettings();
+  const models = cur.models.filter(m => m.id !== id);
+  if (models.length === cur.models.length && cur.defaultModel !== id) return;
+  await aiSaveModelSettings(Object.assign({}, cur, { models: models, defaultModel: cur.defaultModel === id ? '' : cur.defaultModel }));
+}
+async function aiSetModelHealth(id, reason) {
+  await aiUpdateHealth(h => h.set(id, reason || ''));
+  if (reason) { try { await aiPurgeModelSettings(id); } catch (e) { console.error('[AI BANGGUS] Gagal menghapus pengaturan model ' + id + ': ' + e.message); } }
+}
+function aiRestoreRemovedModels() {
+  aiCheckRetryAt.clear();
+  return aiUpdateHealth(h => h.forEach((reason, id) => { if (reason) h.delete(id); }));
+}
+async function aiCheckModel(id) {
+  try {
+    await aiAsk([{ role: 'user', text: 'Balas satu kata: ok' }], id, aiNormalizeModelSettings({ thinking: 'auto' }));
+  } catch (e) {
+    if (e.broken) await aiSetModelHealth(id, e.broken);
+    else aiCheckRetryAt.set(id, Date.now() + AI_CHECK_RETRY_MS);
+    return { result: e.broken ? 'broken' : 'unknown', message: e.broken || publicErr(e, 'gagal dipanggil') };
+  }
+  await aiSetModelHealth(id, '');
+  return { result: 'ok', message: 'berfungsi.' };
+}
+// Cek otomatis di latar belakang: tiap model yang belum pernah dicek dites satu kali.
+async function aiAutoCheck(ids) {
+  if (aiCheckRunning || !AI_API_KEY) return;
+  aiCheckRunning = true;
+  try {
+    for (const id of ids) {
+      if ((aiCheckRetryAt.get(id) || 0) > Date.now()) continue;
+      if ((await aiGetModelHealth()).has(id)) continue;
+      const r = await aiCheckModel(id);
+      console.log('[AI BANGGUS] Cek akses ' + id + ': ' + (r.result === 'broken' ? 'dihapus (' + r.message + ')' : r.result));
+      await new Promise(done => setTimeout(done, AI_CHECK_DELAY_MS));
+    }
+  } catch (e) { console.error('[AI BANGGUS] Cek otomatis gagal: ' + e.message); }
+  finally { aiCheckRunning = false; }
+}
+
+function aiPrettyModelName(id) {
+  return id.replace(/-/g, ' ').replace(/\b[a-z]/g, c => c.toUpperCase());
+}
+
+function aiBuildCatalog(list, settings, health) {
+  const saved = new Map(settings.models.map(m => [m.id, m]));
+  const names = new Map(list.models.map(m => [m.id, m.name]));
+  settings.models.forEach(m => { if (m.custom && !names.has(m.id)) names.set(m.id, ''); });
+  if (list.source !== 'apikey' && aiValidModelId(AI_MODEL) && !names.has(AI_MODEL)) names.set(AI_MODEL, '');
+  const freeFilter = AI_PROVIDER === 'gemini' && settings.freeOnly;
+  return Array.from(names.keys()).filter(id => !health.get(id) && (!freeFilter || AI_FREE_TIER_RE.test(id) || !!(saved.get(id) && saved.get(id).custom))).map(id => {
+    const m = saved.get(id);
+    let enabled = true;
+    let vipOnly = AI_DEFAULT_VIP_MODELS.indexOf(id) !== -1;
+    if (!vipOnly) {
+      if (settings.newPolicy === 'vip') vipOnly = true;
+      else if (settings.newPolicy === 'off') enabled = false;
+      else if (settings.newPolicy === 'auto') vipOnly = /(^|-)pro($|-)|opus/i.test(id);
+    }
+    if (m) { enabled = m.enabled; vipOnly = m.vipOnly; }
+    return { id: id, label: (m && m.label) || names.get(id) || aiPrettyModelName(id), customLabel: (m && m.label) || '', enabled: enabled, vipOnly: vipOnly, custom: !!(m && m.custom) };
+  }).sort((a, b) => b.id.localeCompare(a.id, 'en', { numeric: true }));
+}
+
+async function aiGetCatalog(force) {
+  const settings = await aiGetModelSettings();
+  const list = await aiListProviderModels(force);
+  const health = await aiGetModelHealth();
+  const catalog = aiBuildCatalog(list, settings, health);
+  if (list.source === 'apikey') {
+    const unchecked = catalog.filter(m => m.enabled && !health.has(m.id)).map(m => m.id);
+    if (unchecked.length) aiAutoCheck(unchecked).catch(() => {});
+  }
+  const removed = Array.from(health).filter(h => h[1]).map(h => ({ id: h[0], reason: h[1] }));
+  return { settings: settings, catalog: catalog, removed: removed, source: list.source, error: list.error };
+}
+
+function aiDefaultModelFor(data, userObj) {
+  const premium = aiIsUnlimited(userObj);
+  const usable = data.catalog.filter(m => m.enabled && (!m.vipOnly || premium));
+  const order = [data.settings.defaultModel].concat(AI_PREFERRED_MODELS, [AI_MODEL]);
+  for (const id of order) {
+    const hit = usable.find(m => m.id === id);
+    if (hit) return hit;
+  }
+  return usable[0] || null;
+}
+
+// Aturan akses ditegakkan di server: user biasa tidak bisa memakai model VIP walau request diubah manual.
+function aiPickModel(data, userObj, requested) {
+  const deny = msg => Object.assign(new Error(msg), { statusCode: 403 });
+  if (!requested) {
+    const d = aiDefaultModelFor(data, userObj);
+    if (!d) throw deny('Belum ada model AI yang bisa dipakai akunmu. Upgrade VIP atau hubungi admin.');
+    return d;
+  }
+  const m = data.catalog.find(x => x.id === requested);
+  if (!m || !m.enabled) throw deny('Model ini tidak tersedia. Pilih model lain.');
+  if (m.vipOnly && !aiIsUnlimited(userObj)) throw deny('Model ' + m.label + ' khusus user VIP.');
+  return m;
+}
+
+function aiModelsForUser(data, userObj) {
+  const premium = aiIsUnlimited(userObj);
+  const def = aiDefaultModelFor(data, userObj);
+  return {
+    defaultModel: def ? def.id : '',
+    models: data.catalog.filter(m => m.enabled).map(m => ({ id: m.id, label: m.label, vipOnly: m.vipOnly, locked: m.vipOnly && !premium }))
+  };
+}
+
+// ====== PEMANGGILAN PENYEDIA AI ======
+function aiBuildSystemPrompt(settings) {
+  let today = '';
+  try { today = new Date().toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } catch (e) {}
+  return AI_SYSTEM_PROMPT
+    + (today ? '\nTANGGAL HARI INI: ' + today + ' (WIB).' : '');
+}
+
+function aiImageParts(dataUrl) {
+  const mm = dataUrl ? /^data:(image\/[a-z+.-]+);base64,(.+)$/i.exec(dataUrl) : null;
+  if (!mm) return null;
+  const mime = mm[1].toLowerCase();
+  return { mime: mime === 'image/jpg' ? 'image/jpeg' : mime, data: mm[2] };
+}
+
+// Susunan request Gemini dari yang paling lengkap ke paling sederhana (tidak semua model mendukung semua opsi).
+function aiGeminiVariants(msgs, model, system, settings) {
+  const contents = msgs.map(m => {
+    const parts = [{ text: m.text || 'Tolong lihat gambar ini.' }];
+    const img = aiImageParts(m.image);
+    if (img) parts.push({ inlineData: { mimeType: img.mime, data: img.data } });
+    return { role: m.role === 'assistant' ? 'model' : 'user', parts: parts };
+  });
+  const base = { systemInstruction: { parts: [{ text: system }] }, contents: contents };
+  let thinking = null;
+  // Mode respon cepat: model pintar tetap dipakai, tapi waktu berpikirnya dibatasi dan pencarian web dimatikan.
+  const fast = !!settings.fastOnly;
+  const level = fast ? 'low' : settings.thinking;
+  if (fast || level !== 'auto') {
+    if (/^gemini-2\.5/.test(model)) thinking = { thinkingBudget: fast ? 512 : (level === 'low' ? 1024 : (level === 'medium' ? 8192 : 24576)) };
+    else if (/^gemini-([3-9]|\d\d)/.test(model)) thinking = { thinkingLevel: level };
+  }
+  const full = Object.assign({}, base, { generationConfig: Object.assign({ maxOutputTokens: fast ? 16384 : 32768 }, thinking ? { thinkingConfig: thinking } : {}) });
+  const variants = [];
+  if (settings.webSearch && !fast) variants.push(Object.assign({}, full, { tools: [{ google_search: {} }] }));
+  variants.push(full);
+  variants.push(Object.assign({}, base, { generationConfig: { maxOutputTokens: 8192 } }));
+  // Untuk model tanpa systemInstruction (mis. sebagian Gemma)
+  const merged = contents.map((c, i) => i ? c : { role: c.role, parts: [{ text: system + '\n\n---\n' }].concat(c.parts) });
+  variants.push({ contents: merged, generationConfig: { maxOutputTokens: 4096 } });
+  return variants;
+}
+
+function aiProviderError(status) {
+  if (status === 429) return safeErr('Model ini sedang ramai atau kuotanya habis. Coba lagi nanti atau pilih model lain.');
+  if (status === 404) return safeErr('Model ini tidak tersedia untuk API key server. Pilih model lain.');
+  if (status === 401 || status === 403) return safeErr('API key tidak punya akses ke model ini. Hubungi admin.');
+  return safeErr('AI Banggus sedang sibuk, coba lagi nanti atau pilih model lain.');
+}
+
+async function aiAskGemini(msgs, model, system, settings) {
+  const m = encodeURIComponent(model);
+  const endpoints = [
+    { url: 'https://generativelanguage.googleapis.com/v1beta/models/' + m + ':generateContent', headers: { 'x-goog-api-key': AI_API_KEY } },
+    { url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/' + m + ':generateContent?key=' + encodeURIComponent(AI_API_KEY), headers: {} }
+  ];
+  const variants = aiGeminiVariants(msgs, model, system, settings);
+  const deadline = Date.now() + AI_TIMEOUT_MS;
+  const statuses = [];
+  let zeroQuota = false;
+  let rejected = false;
+  for (const ep of endpoints) {
+    for (let i = 0; i < variants.length; i++) {
+      const left = deadline - Date.now();
+      if (left < 2000) throw safeErr('AI terlalu lama menjawab. Coba pertanyaan lebih pendek atau model lain.');
+      let r;
+      try { r = await aiHttpPostJson(ep.url, ep.headers, variants[i], left); }
+      catch (e) { console.error('[AI BANGGUS] Gagal konek ke ' + ep.url.split('?')[0] + ': ' + e.message); break; }
+      if (r.status >= 200 && r.status < 300 && r.json) {
+        const cand = r.json.candidates && r.json.candidates[0];
+        const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+        let text = parts.filter(p => p && !p.thought).map(p => p.text || '').join('').trim();
+        if (!text) return '';
+        if (cand.finishReason === 'MAX_TOKENS') text += '\n\n(Jawaban terpotong. Ketik "lanjutkan" untuk meneruskan.)';
+        const links = ((cand.groundingMetadata && cand.groundingMetadata.groundingChunks) || []).map(c => c && c.web).filter(w => w && /^https?:\/\//.test(w.uri || '')).slice(0, 5);
+        if (links.length) text += '\n\n**Sumber:**\n' + links.map(w => '- [' + String(w.title || 'tautan').replace(/[\[\]]/g, '') + '](' + w.uri + ')').join('\n');
+        return text;
+      }
+      console.error('[AI BANGGUS] Provider error ' + r.status + ' (' + ep.url.split('?')[0] + '): ' + String(r.text || '').slice(0, 400));
+      statuses.push(r.status);
+      const badKey = /API[_ ]key/i.test(String(r.text || ''));
+      if (r.status === 429 && /limit\\?["']?\s*:\s*\\?["']?0(?![\d.])/.test(String(r.text || ''))) zeroQuota = true;
+      if (statuses.length === 1 && r.status === 400 && !badKey) rejected = true;
+      const retrySimpler = (r.status === 400 && !badKey) || (r.status === 429 && !!variants[i].tools);
+      if (!retrySimpler) break;
+    }
+  }
+  const err = aiProviderError([429, 404, 401, 403].find(s => statuses.indexOf(s) !== -1));
+  // broken = alasan model tidak bisa dipakai; permanent = aman disembunyikan otomatis saat chat
+  if (zeroQuota) { err.broken = 'tidak ada kuota gratis'; err.permanent = true; }
+  else if (statuses.indexOf(429) === -1) {
+    if (statuses.indexOf(404) !== -1) { err.broken = 'tidak ditemukan'; err.permanent = true; }
+    else if (statuses.length && statuses.every(s => s === 401 || s === 403)) err.broken = 'akses ditolak';
+    else if (rejected) err.broken = 'request ditolak';
+  }
+  throw err;
+}
+
+async function aiAsk(turns, model, settings) {
+  const msgs = aiNormalizeTurns(turns);
+  if (!msgs.length) throw safeErr('Pesan kosong.');
+  const system = aiBuildSystemPrompt(settings);
+  if (AI_PROVIDER === 'gemini') {
+    const g = await aiAskGemini(msgs, model, system, settings);
+    if (!g) throw safeErr('AI Banggus tidak memberi jawaban, coba kirim ulang.');
+    return g;
+  }
+  const anthropic = AI_PROVIDER === 'anthropic';
+  const messages = msgs.map(m => {
+    const img = aiImageParts(m.image);
+    if (!img) return { role: m.role, content: m.text };
+    const text = { type: 'text', text: m.text || 'Tolong lihat gambar ini.' };
+    return { role: m.role, content: anthropic ? [{ type: 'image', source: { type: 'base64', media_type: img.mime, data: img.data } }, text] : [text, { type: 'image_url', image_url: { url: m.image } }] };
+  });
+  const body = anthropic
+    ? { model: model, max_tokens: 8192, system: system, messages: messages }
+    : { model: model, max_tokens: 8192, messages: [{ role: 'system', content: system }].concat(messages) };
+  const headers = anthropic ? { 'x-api-key': AI_API_KEY, 'anthropic-version': '2023-06-01' } : { Authorization: 'Bearer ' + AI_API_KEY };
+  const r = await aiHttpPostJson(AI_API_URL, headers, body, AI_TIMEOUT_MS);
+  if (r.status < 200 || r.status >= 300 || !r.json) {
+    console.error('[AI BANGGUS] Provider error ' + r.status + ': ' + String(r.text || '').slice(0, 300));
+    throw aiProviderError(r.status);
+  }
+  let reply = '';
+  if (anthropic) {
+    reply = (Array.isArray(r.json.content) ? r.json.content : []).map(b => (b && b.type === 'text') ? b.text : '').join('');
+  } else {
+    const c = r.json.choices && r.json.choices[0] && r.json.choices[0].message ? r.json.choices[0].message.content : '';
+    reply = Array.isArray(c) ? c.map(p => (p && p.text) || '').join('') : String(c || '');
+  }
+  reply = String(reply || '').trim();
+  if (!reply) throw safeErr('AI Banggus tidak memberi jawaban, coba kirim ulang.');
+  return reply;
+}
+
+function aiSafeFileName(name) {
+  let n = String(name || '').split(/[\\/]/).pop().replace(/[^A-Za-z0-9._ ()-]/g, '_').replace(/^\.+/, '').trim().slice(0, 80);
+  if (!n) n = 'file.txt';
+  if (n.indexOf('.') === -1) n += '.txt';
+  const ext = n.split('.').pop().toLowerCase();
+  if (AI_BLOCKED_EXT.indexOf(ext) !== -1) n = n.replace(/\.[^.]*$/, '') + '.txt';
+  return n;
+}
+
+// Pisahkan blok [[FILE:nama]]...[[/FILE]] dari teks jawaban AI.
+function aiExtractFiles(reply) {
+  const files = [];
+  const re = /\[\[FILE:([^\]\r\n]{1,120})\]\][ \t]*\r?\n?([\s\S]*?)(?:\r?\n?\[\[\/FILE\]\]|$)/g;
+  const text = String(reply || '').replace(re, (m, rawName, body) => {
+    if (files.length < AI_MAX_FILES_OUT) {
+      let content = String(body || '').replace(/^\s*```[^\n]*\n/, '').replace(/\n```\s*$/, '');
+      content = content.slice(0, AI_MAX_FILE_CHARS);
+      const name = aiSafeFileName(rawName);
+      const ext = name.split('.').pop().toLowerCase();
+      files.push({ name: name, mime: AI_MIME_BY_EXT[ext] || 'text/plain', size: Buffer.byteLength(content, 'utf8'), content: content });
+    }
+    return '\n';
+  }).replace(/\n{3,}/g, '\n\n').trim();
+  return { text: text, files: files };
+}
+
 const FEATURE_ACCESS_DEFAULTS = {
   generator: { enabled: true, vipOnly: false },
   hdfoto: { enabled: true, vipOnly: false },
   hdvideo: { enabled: true, vipOnly: false },
   capcutPro: { enabled: true, vipOnly: false },
-  nglSpam: { enabled: true, vipOnly: false },
+  instagramLikes: { enabled: true, vipOnly: false },
+  aiBanggus: { enabled: true, vipOnly: false },
   orders: { enabled: true, vipOnly: false },
   vipshop: { enabled: true, vipOnly: false },
   chat: { enabled: true, vipOnly: false },
@@ -89,8 +682,8 @@ const FEATURE_ACCESS_DEFAULTS = {
   request: { enabled: true, vipOnly: false },
   contact: { enabled: true, vipOnly: false }
 };
-// Hanya 4 fitur ini yang bisa dikontrol admin: AM, HD Foto, CapCut, NGL.
-const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'nglSpam'];
+// Fitur yang dapat dikontrol admin melalui panel akses fitur.
+const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'instagramLikes', 'aiBanggus'];
 function resolveFeatureId(id) {
   const s = String(id || '').toLowerCase();
   return ADMIN_CONTROLLABLE_FEATURES.find(f => f.toLowerCase() === s) || null;
@@ -220,6 +813,55 @@ async function consumeFeatureQuota(username, featureId) {
   return { userObj, quotaEntry, isVipActive, usedQuota: userObj.activatedEmails ? userObj.activatedEmails.length : usedQuota, totalQuota };
 }
 
+
+
+// Ambil token CSRF dan cookie sesi Leofame, lalu kirim permintaan likes.
+async function requestLeofameInstagramLikes(postUrl, quantity, speed) {
+  const page = await httpRequestBuffer(INSTAGRAM_LIKES_PAGE, {
+    method: 'GET',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/json,*/*'
+    },
+    timeout: INSTAGRAM_LIKES_TIMEOUT
+  }, 3);
+  if (page.status < 200 || page.status >= 300) throw safeErr('Tidak dapat membuka layanan Instagram Likes.');
+  const html = page.body.toString('utf8');
+  const inputs = html.match(/<input\b[^>]*>/gi) || [];
+  let token = null;
+  for (const input of inputs) {
+    if (!/\bname\s*=\s*["']token["']/i.test(input)) continue;
+    const m = input.match(/\bvalue\s*=\s*["']([^"']+)["']/i);
+    if (m) { token = m[1]; break; }
+  }
+  if (!token) throw safeErr('Token layanan Instagram Likes tidak ditemukan.');
+  const cookies = page.headers && page.headers['set-cookie'] ? page.headers['set-cookie'] : [];
+  const cookieHeader = (Array.isArray(cookies) ? cookies : [cookies]).map(v => String(v).split(';')[0]).filter(Boolean).join('; ');
+  const form = new URLSearchParams({
+    token, timezone_offset: 'empty', timezone_offset_2: '1234',
+    free_link: postUrl, quantity: String(quantity), speed: String(speed)
+  }).toString();
+  const response = await httpRequestBuffer(INSTAGRAM_LIKES_PAGE + '?api=1', {
+    method: 'POST',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/json,*/*',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Content-Length': String(Buffer.byteLength(form)),
+      'Origin': INSTAGRAM_LIKES_BASE, 'Referer': INSTAGRAM_LIKES_PAGE,
+      'Cookie': cookieHeader, 'X-Requested-With': 'XMLHttpRequest'
+    },
+    body: form, timeout: INSTAGRAM_LIKES_TIMEOUT
+  }, 3);
+  const raw = response.body.toString('utf8');
+  let data;
+  try { data = raw ? JSON.parse(raw) : {}; } catch (e) { data = null; }
+  if (response.status !== 200 || !data || !apiIsSuccess(response.status, data)) {
+    console.error('[INSTAGRAM LIKES] Layanan menolak request:', response.status, raw.slice(0, 400));
+    throw safeErr('Layanan Instagram Likes gagal memproses permintaan. Coba lagi nanti.');
+  }
+  return data;
+}
 
 // ====== KONFIGURASI CHAT GLOBAL ======
 // Pesan chat TIDAK dihapus otomatis. Batas di bawah hanya membatasi jumlah pesan terbaru yang dikirim ke browser (data di database tetap utuh).
@@ -889,7 +1531,7 @@ self.addEventListener('notificationclick', function(event) {
 });
 `;
 
-// ====== BONUS QUOTA EXPIRY ======
+// ====== MASA BERLAKU BONUS LIMIT REQUEST ======
 async function checkAndExpireBonusQuota(username) {
   try {
     const userObj = await getUserFromDb(username);
@@ -931,10 +1573,11 @@ setTimeout(sweepExpiredBonusQuotas, 15 * 1000);
 setInterval(sweepExpiredBonusQuotas, 10 * 60 * 1000);
 
 // ====== HD FOTO (UPSCALE) - tanpa dependensi tambahan ======
-const UPSCALE_ENDPOINT = 'https://api.izzxd.my.id/api/tools/upscale';
+const UPSCALE_ENDPOINT = 'https://api.kyzznekoo.my.id/api/imgbb/upscale-image';
 // API key dapat dipindahkan ke environment variable UPSCALE_API_KEY untuk keamanan.
-const UPSCALE_API_KEY = String(process.env.UPSCALE_API_KEY || 'izzxd-i3fvfjr');
-const UPSCALE_RESOLUSI = 4; // dikirim ke API sebagai parameter scale
+const UPSCALE_API_KEY = String(process.env.UPSCALE_API_KEY || 'sk_xof_c55534e72b71ed35f19e214cdd8d4717');
+const UPSCALE_RESOLUSI = 4; // dikirim ke API sebagai field "upscale" (string)
+const UPSCALE_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36';
 
 // Penyimpanan sementara agar gambar upload user punya URL publik (API upscale butuh parameter ?image=)
 const hdTempImages = new Map();
@@ -1047,81 +1690,142 @@ async function uploadToPublicHost(buffer, contentType, filename) {
   throw safeErr('Gagal menyiapkan gambar. Coba lagi beberapa saat.');
 }
 
+// Cari URL http(s) pertama di dalam objek respon (kunci umum didahulukan)
+function upscalePickUrl(o, depth) {
+  depth = depth || 0;
+  if (!o || depth > 4) return null;
+  if (typeof o === 'string') return /^https?:\/\//i.test(o) ? o : null;
+  if (typeof o !== 'object') return null;
+  const keys = ['url', 'result', 'image', 'output', 'download', 'link', 'upscaled', 'hd', 'data'];
+  for (const k of keys) { const r = upscalePickUrl(o[k], depth + 1); if (r) return r; }
+  for (const k of Object.keys(o)) { const r = upscalePickUrl(o[k], depth + 1); if (r) return r; }
+  return null;
+}
+
+// POST JSON ke API upscale: { file, upscale } + header X-apikey
+function upscaleCallApi(fileValue, resolusi) {
+  const body = Buffer.from(JSON.stringify({ file: fileValue, upscale: String(resolusi) }), 'utf8');
+  return httpRequestBuffer(UPSCALE_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'User-Agent': UPSCALE_UA,
+      'Content-Type': 'application/json',
+      'Accept': '*/*',
+      'X-apikey': UPSCALE_API_KEY,
+      'Content-Length': body.length
+    },
+    body,
+    timeout: 180000
+  }, 3);
+}
+
+// POST multipart/form-data: field "file" (biner gambar) + field "upscale"
+function upscaleCallMultipart(buffer, contentType, filename, resolusi) {
+  const boundary = '----WebKitFormBoundary' + crypto.randomBytes(12).toString('hex');
+  const head = Buffer.from(
+    '--' + boundary + '\r\nContent-Disposition: form-data; name="upscale"\r\n\r\n' + String(resolusi) + '\r\n' +
+    '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="' + filename + '"\r\nContent-Type: ' + contentType + '\r\n\r\n'
+  );
+  const tail = Buffer.from('\r\n--' + boundary + '--\r\n');
+  const body = Buffer.concat([head, buffer, tail]);
+  return httpRequestBuffer(UPSCALE_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'User-Agent': UPSCALE_UA,
+      'Content-Type': 'multipart/form-data; boundary=' + boundary,
+      'Accept': '*/*',
+      'X-apikey': UPSCALE_API_KEY,
+      'Content-Length': body.length
+    },
+    body,
+    timeout: 180000
+  }, 3);
+}
+
+// Ubah respon API menjadi { buffer, contentType }, atau lempar error jika gagal
+async function upscaleParseResponse(resp, label) {
+  if (resp.status < 200 || resp.status >= 300) {
+    console.error('[HD] Upscale API error (' + (label || '?') + ')', resp.status, resp.body.toString('utf8').substring(0, 500));
+    throw safeErr('Server upscale sedang bermasalah. Coba lagi nanti.');
+  }
+  const ct = String(resp.headers['content-type'] || '').split(';')[0].toLowerCase();
+  const sniffed = sniffImageType(resp.body);
+  if (ct.indexOf('image/') === 0 || sniffed) {
+    return { buffer: resp.body, contentType: ct.indexOf('image/') === 0 ? ct : (sniffed || 'image/png') };
+  }
+
+  let j;
+  try { j = JSON.parse(resp.body.toString('utf8')); } catch (e) { j = null; }
+  if (j) {
+    if (apiExplicitFlag(j) === false) {
+      console.error('[HD] Upscale API mengembalikan false:', JSON.stringify(j).substring(0, 300));
+      throw safeErr('Upscale gagal. Coba lagi nanti.');
+    }
+    const cand = upscalePickUrl(j);
+    if (cand) {
+      const dl = await httpRequestBuffer(cand, { method: 'GET', headers: { 'User-Agent': UPSCALE_UA } }, 3);
+      const t2 = sniffImageType(dl.body);
+      if (dl.status >= 200 && dl.status < 300 && t2) return { buffer: dl.body, contentType: t2 };
+      console.error('[HD] Gagal unduh hasil upscale:', dl.status);
+    }
+    // Hasil bisa juga berupa base64 / data URI
+    const findB64 = (o, d) => {
+      d = d || 0;
+      if (!o || d > 4) return null;
+      if (typeof o === 'string') {
+        const m = o.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+        if (m) return Buffer.from(m[2], 'base64');
+        if (o.length > 200 && /^[A-Za-z0-9+/=\r\n]+$/.test(o)) return Buffer.from(o, 'base64');
+        return null;
+      }
+      if (typeof o === 'object') { for (const k of Object.keys(o)) { const r = findB64(o[k], d + 1); if (r) return r; } }
+      return null;
+    };
+    const b64 = findB64(j);
+    const t3 = b64 && sniffImageType(b64);
+    if (b64 && t3) return { buffer: b64, contentType: t3 };
+    const msg = j.message || j.error || (j.result && j.result.message);
+    if (msg && typeof msg === 'string') console.error('[HD] Upscale gagal:', msg.substring(0, 200));
+  }
+  throw safeErr('Upscale gagal. Coba lagi nanti.');
+}
+
 async function upscaleImage(input, meta) {
   let tempToken = null;
   try {
     meta = meta || {};
-    let imageUrl;
-    let publicUploaded = false;
-    const bufInput = Buffer.isBuffer(input) ? input : null;
-    const bufType = bufInput ? (meta.contentType || sniffImageType(bufInput) || 'image/jpeg') : null;
-    const bufName = meta.filename || 'image.jpg';
+    const resolusi = meta.resolusi || UPSCALE_RESOLUSI;
+    let buf = Buffer.isBuffer(input) ? input : null;
+    let imgType = buf ? (meta.contentType || sniffImageType(buf) || 'image/jpeg') : null;
+    let imgName = meta.filename || 'image.jpg';
 
-    if (bufInput) {
+    if (!buf) {
+      if (typeof input !== 'string' || !/^https?:\/\//i.test(input)) throw safeErr('URL gambar tidak valid.');
+      const dl = await httpRequestBuffer(input, { method: 'GET', headers: { 'User-Agent': UPSCALE_UA } }, 3);
+      const t = sniffImageType(dl.body);
+      if (dl.status < 200 || dl.status >= 300 || !t) throw safeErr('Gambar dari URL tidak bisa diunduh.');
+      buf = dl.body; imgType = t; imgName = 'image.' + (t === 'image/png' ? 'png' : t === 'image/webp' ? 'webp' : 'jpg');
+    }
+
+    // Utama: upload file (multipart) -> field "file"
+    let firstErr;
+    try {
+      return await upscaleParseResponse(await upscaleCallMultipart(buf, imgType, imgName, resolusi), 'multipart');
+    } catch (e1) { firstErr = e1; }
+
+    // Cadangan: JSON dengan URL publik gambar
+    try {
+      let imageUrl;
       if (!meta.publicBase || isPrivateOrLocalBase(meta.publicBase)) {
-        // Host server lokal/internal -> API upscale menolak. Pakai hosting publik.
-        imageUrl = await uploadToPublicHost(bufInput, bufType, bufName);
-        publicUploaded = true;
+        imageUrl = await uploadToPublicHost(buf, imgType, imgName);
       } else {
-        tempToken = hdTempStore(bufInput, bufType);
+        tempToken = hdTempStore(buf, imgType);
         imageUrl = String(meta.publicBase).replace(/\/+$/, '') + '/hd-tmp/' + tempToken;
       }
-    } else if (typeof input === 'string') {
-      if (!/^https?:\/\//i.test(input)) throw safeErr('URL gambar tidak valid.');
-      imageUrl = input;
-    } else {
-      throw new Error('Input harus berupa URL (string) atau Buffer.');
+      return await upscaleParseResponse(await upscaleCallApi(imageUrl, resolusi), 'json-url');
+    } catch (e2) {
+      throw firstErr || e2;
     }
-
-    const resolusi = meta.resolusi || UPSCALE_RESOLUSI;
-    const callApi = (u) => httpRequestBuffer(UPSCALE_ENDPOINT + '?image=' + encodeURIComponent(u) + '&scale=' + encodeURIComponent(resolusi) + '&apikey=' + encodeURIComponent(UPSCALE_API_KEY), { method: 'GET', headers: { 'Accept': '*/*' }, timeout: 180000 }, 3);
-
-    let resp = await callApi(imageUrl);
-
-    // Jika API menolak karena host internal/lokal, ulangi lewat hosting publik
-    if ((resp.status < 200 || resp.status >= 300) && bufInput && !publicUploaded &&
-        /internal|lokal|local|private|tidak diizinkan|not allowed/i.test(resp.body.toString('utf8'))) {
-      imageUrl = await uploadToPublicHost(bufInput, bufType, bufName);
-      publicUploaded = true;
-      resp = await callApi(imageUrl);
-    }
-
-    if (resp.status < 200 || resp.status >= 300) {
-      console.error('[HD] Upscale API error', resp.status, resp.body.toString('utf8').substring(0, 300));
-      throw safeErr('Server upscale sedang bermasalah. Coba lagi nanti.');
-    }
-
-    const ct = String(resp.headers['content-type'] || '').split(';')[0].toLowerCase();
-    const sniffed = sniffImageType(resp.body);
-    if (ct.indexOf('image/') === 0 || sniffed) {
-      return { buffer: resp.body, contentType: ct.indexOf('image/') === 0 ? ct : sniffed };
-    }
-
-    let j;
-    try { j = JSON.parse(resp.body.toString('utf8')); } catch (e) { j = null; }
-    if (j) {
-      // Deteksi flag respon API: false = gagal
-      if (apiExplicitFlag(j) === false) {
-        console.error('[HD] Upscale API mengembalikan false:', JSON.stringify(j).substring(0, 300));
-        throw safeErr('Upscale gagal. Coba lagi nanti.');
-      }
-      const pick = (o) => {
-        if (!o) return null;
-        if (typeof o === 'string') return o;
-        return o.url || o.result || o.image || o.output || o.download || o.link || null;
-      };
-      let cand = pick(j.result) || pick(j.data) || pick(j);
-      if (cand && typeof cand === 'object') cand = pick(cand);
-      if (typeof cand === 'string' && /^https?:\/\//i.test(cand)) {
-        const dl2 = await httpRequestBuffer(cand, { method: 'GET' }, 3);
-        const t2 = sniffImageType(dl2.body);
-        if (dl2.status >= 200 && dl2.status < 300 && t2) return { buffer: dl2.body, contentType: t2 };
-      }
-      const msg = j.message || j.error || (j.result && j.result.message);
-      if (msg && typeof msg === 'string') { console.error('[HD] Upscale gagal:', msg.substring(0, 200)); throw safeErr('Upscale gagal. Coba lagi nanti.'); }
-    }
-
-    throw safeErr('Upscale gagal. Coba lagi nanti.');
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error));
   } finally {
@@ -1313,24 +2017,63 @@ function downloadRemoteVideoToFile(urlStr, filePath, maxBytes, redirectsLeft = 4
   });
 }
 
+// Pilih ffmpeg yang benar-benar bisa dijalankan (ffmpeg-static bisa gagal di Termux/ARM/izin eksekusi)
+let HV_FFMPEG_CHECKED = false;
+async function hvEnsureFfmpeg() {
+  if (HV_FFMPEG_CHECKED) return;
+  const cands = [];
+  if (process.env.FFMPEG_PATH) cands.push(process.env.FFMPEG_PATH);
+  if (HV_FFMPEG) cands.push(HV_FFMPEG);
+  try { const p = require('ffmpeg-static'); if (p) cands.push(p); } catch (e) {}
+  cands.push('ffmpeg', '/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/data/data/com.termux/files/usr/bin/ffmpeg');
+  for (const c of Array.from(new Set(cands))) {
+    try {
+      await execFileAsync(c, ['-version'], { timeout: 10000, maxBuffer: 1024 * 1024 });
+      HV_FFMPEG = c; HV_FFMPEG_CHECKED = true;
+      console.log('[HD VIDEO] ffmpeg dipakai:', c);
+      return;
+    } catch (e) {
+      console.error('[HD VIDEO] ffmpeg tidak bisa dijalankan:', c, '->', e && (e.code || e.message));
+    }
+  }
+  throw safeErr('Layanan HD Video belum siap di server (ffmpeg tidak bisa dijalankan).');
+}
+
 async function hdVideoProbe(filePath) {
+  await hvEnsureFfmpeg();
+  let size = 0; try { size = fs.statSync(filePath).size; } catch (e) {}
   let stderr = '';
   try {
-    await execFileAsync(HV_FFMPEG, ['-hide_banner', '-i', filePath], { timeout: 20000, maxBuffer: HV_FFMPEG_BUFFER });
+    await execFileAsync(HV_FFMPEG, ['-hide_banner', '-i', filePath], { timeout: 30000, maxBuffer: HV_FFMPEG_BUFFER });
   } catch (error) {
-    if (error && error.code === 'ENOENT') { console.error('[HD VIDEO] ffmpeg tidak ditemukan:', HV_FFMPEG); throw safeErr('Layanan HD Video belum siap di server.'); }
     stderr = String((error && error.stderr) || '');
+    // Gagal menjalankan ffmpeg itu sendiri (bukan sekadar "tanpa output" yang normal)
+    if (!stderr && error && (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'ENOEXEC' || error.killed)) {
+      console.error('[HD VIDEO] ffmpeg gagal dijalankan:', HV_FFMPEG, error.code || error.message);
+      HV_FFMPEG_CHECKED = false;
+      throw safeErr(error.killed ? 'Membaca video terlalu lama. Coba video yang lebih kecil.' : 'Layanan HD Video belum siap di server.');
+    }
   }
   const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-  const resMatch = stderr.match(/Video:.*?(\d{2,5})x(\d{2,5})/);
-  const fpsMatch = stderr.match(/Video:[^\n]*?,\s*(\d+(?:\.\d+)?)\s*fps/);
-  return {
+  // Ambil baris stream video, buang tag hex (mis. "avc1 / 0x31637661") lalu cari WxH
+  const vLine = (stderr.split('\n').find(l => /Stream #.*Video:/.test(l) && !/attached pic/i.test(l)) || stderr.split('\n').find(l => /Stream #.*Video:/.test(l)) || '');
+  const vClean = vLine.replace(/(?<![0-9A-Za-z])0x[0-9a-fA-F]+/g, '').replace(/\[[^\]]*\]/g, ' ');
+  const resMatch = vClean.match(/[\s,](\d{2,5})x(\d{2,5})(?=[\s,]|$)/);
+  const fpsMatch = vLine.match(/,\s*(\d+(?:\.\d+)?)\s*fps/);
+  const meta = {
     fps: fpsMatch ? Number(fpsMatch[1]) : null,
     width: resMatch ? Number(resMatch[1]) : null,
     height: resMatch ? Number(resMatch[2]) : null,
     duration: durMatch ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]) : 0,
     audio: /Stream.*Audio:/i.test(stderr)
   };
+  if (!meta.width || !meta.height) {
+    console.error('[HD VIDEO] Probe gagal membaca video. ukuran=' + size + ' byte | stderr=' + stderr.replace(/\s+/g, ' ').slice(-600));
+    if (size === 0) meta.hint = 'Video gagal terkirim (file kosong). Coba upload ulang.';
+    else if (/moov atom not found/i.test(stderr)) meta.hint = 'Video tidak lengkap/rusak (upload terpotong). Coba upload ulang atau pakai video lain.';
+    else if (/Invalid data found|could not find codec|Unsupported|does not contain any stream/i.test(stderr) || !/Stream #.*Video:/.test(stderr)) meta.hint = 'Format video tidak didukung atau file rusak. Coba konversi ke MP4 (H.264).';
+  }
+  return meta;
 }
 
 async function hdVideoEnhance(inputPath, outPath, meta) {
@@ -1375,7 +2118,7 @@ function generateOrderId(prefix = 'ORD') {
   return `${prefix}-${dateStr}-${timeStr}-${random}`;
 }
 
-// ====== AUTO REFILL QUOTA ======
+// ====== PENGEMBALIAN LIMIT REQUEST OTOMATIS ======
 async function refillQuotaIfNeeded(username, quotaEntry) {
   try {
     const userObj = await getUserFromDb(username);
@@ -1386,13 +2129,13 @@ async function refillQuotaIfNeeded(username, quotaEntry) {
         userObj.activatedEmails.splice(idx, 1);
         if (userObj.activatedEmails.length < ((userObj.baseQuota || BASE_QUOTA) + (userObj.bonusQuota || 0))) userObj.requestExhaustedAt = 0;
         await saveUserToDb(username, userObj);
-        console.log(`[QUOTA REFILL] User ${username} - "${quotaEntry}" dikembalikan`);
+        console.log(`[LIMIT REFILL] User ${username} - "${quotaEntry}" dikembalikan`);
         return true;
       }
     }
     return false;
   } catch (e) {
-    console.error('[QUOTA REFILL] Error:', e.message);
+    console.error('[LIMIT REFILL] Error:', e.message);
     return false;
   }
 }
@@ -1540,8 +2283,10 @@ const FEATURE_ROUTES = [
     api: ['/api/hd-video', '/api/hd-video/result/:token'] },
   { id: 'capcutpro', name: 'CapCut Pro', path: '/capcut-pro', aliases: ['/capcut', '/capcutpro'],
     api: ['/api/capcut-pro'] },
-  { id: 'nglSpam', name: 'NGL Spam', path: '/ngl-spam', aliases: ['/ngl', '/nglspam'],
-    api: ['/api/ngl-spam'] },
+  { id: 'instagramLikes', name: 'Instagram Likes', path: '/instagram-likes', aliases: ['/ig-likes', '/instagramlikes'],
+    api: ['/api/instagram-likes'] },
+  { id: 'aiBanggus', name: 'AI Banggus', path: '/ai-banggus', aliases: ['/ai', '/aibanggus', '/chat-ai'],
+    api: ['/api/ai/status', '/api/ai/chat', '/api/ai/reset-limit'] },
   { id: 'orders', name: 'Orderan Saya', path: '/orderan', aliases: ['/orders', '/order'],
     api: ['/api/orders/my'] },
   { id: 'vipshop', name: 'Beli VIP', path: '/beli-vip', aliases: ['/vip', '/vipshop', '/vip-shop'],
@@ -1558,6 +2303,8 @@ const FEATURE_ROUTES = [
     api: [] },
   { id: 'admin', name: 'Panel Admin', path: '/admin', aliases: ['/panel-admin'], adminOnly: true,
     api: ['/api/admin/*'] },
+  { id: 'adminAi', name: 'Pengaturan Model AI', path: '/admin/ai', aliases: ['/admin-ai', '/admin/model-ai'], adminOnly: true,
+    api: ['/api/admin/ai-models', '/api/admin/ai-models/test'] },
   { id: 'analytics', name: 'Analitik Server', path: '/analitik-server', aliases: ['/analitik', '/analytics'], adminOnly: true,
     api: ['/api/admin/analytics'] }
 ];
@@ -1681,6 +2428,292 @@ function sendHtmlPage(req, res) {
   res.end(htmlTemplate);
 }
 
+// ====== KODE SISI BROWSER UNTUK AI (disisipkan ke halaman memakai toString) ======
+function aiClientScript() {
+  var NL = String.fromCharCode(10);
+  var TICK = String.fromCharCode(96);
+  var FENCE = TICK + TICK + TICK;
+  var models = [];
+  var defaultModel = '';
+  var adminData = null;
+
+  function el(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+  function token() { return localStorage.getItem('authToken') || ''; }
+
+  // ---------- Format jawaban (markdown) ----------
+  function inline(s) {
+    var codes = [];
+    s = s.replace(new RegExp(TICK + '([^' + TICK + ']+)' + TICK, 'g'), function(m, c) { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+    s = esc(s)
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/(^|[^*])\*([^*\s][^*]*)\*(?!\*)/g, '$1<i>$2</i>');
+    return s.replace(/\u0000(\d+)\u0000/g, function(m, i) { return '<code>' + esc(codes[+i]) + '</code>'; });
+  }
+  function cells(line) { return line.trim().replace(/^\||\|$/g, '').split('|'); }
+  function blocks(text) {
+    var lines = text.split(NL), out = '', list = '', i, m;
+    function closeList() { if (list) { out += '</' + list + '>'; list = ''; } }
+    for (i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || '')) {
+        closeList();
+        out += '<div class="ai-table"><table><tr>' + cells(line).map(function(c) { return '<th>' + inline(c.trim()) + '</th>'; }).join('') + '</tr>';
+        for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) out += '<tr>' + cells(lines[i]).map(function(c) { return '<td>' + inline(c.trim()) + '</td>'; }).join('') + '</tr>';
+        out += '</table></div>'; i--; continue;
+      }
+      if ((m = /^\s*(#{1,6})\s+(.*)$/.exec(line))) { closeList(); out += '<div class="ai-h">' + inline(m[2]) + '</div>'; continue; }
+      if ((m = /^\s*(?:([-*•])|(\d+)[.)])\s+(.*)$/.exec(line))) {
+        var tag = m[1] ? 'ul' : 'ol';
+        if (list !== tag) { closeList(); out += '<' + tag + (tag === 'ol' ? ' start="' + Number(m[2]) + '"' : '') + '>'; list = tag; }
+        out += '<li>' + inline(m[3]) + '</li>'; continue;
+      }
+      closeList();
+      if (!line.trim()) { out += '<div class="ai-gap"></div>'; continue; }
+      out += '<div>' + inline(line) + '</div>';
+    }
+    closeList();
+    return out;
+  }
+  window.aiFormatText = function(text) {
+    var parts = String(text || '').split(FENCE), out = '';
+    for (var i = 0; i < parts.length; i++) {
+      if (i % 2 === 0) { out += blocks(parts[i].replace(/^\n+|\n+$/g, '')); continue; }
+      var code = parts[i], nl = code.indexOf(NL), lang = '';
+      if (nl !== -1 && nl < 24 && code.slice(0, nl).trim().indexOf(' ') === -1) { lang = code.slice(0, nl).trim(); code = code.slice(nl + 1); }
+      out += '<div class="ai-codebox"><div class="ai-codehead"><span>' + esc(lang || 'kode') + '</span><button type="button" onclick="aiCopyCode(this)">Salin</button></div><pre class="ai-code">' + esc(code.replace(/\n$/, '')) + '</pre></div>';
+    }
+    return out;
+  };
+  function copy(text) {
+    if (!navigator.clipboard) return showToast('Browser tidak mendukung salin otomatis', 'error');
+    navigator.clipboard.writeText(text).then(function() { showToast('Disalin', 'success'); }, function() { showToast('Gagal menyalin', 'error'); });
+  }
+  window.aiCopyCode = function(btn) { copy(btn.parentNode.nextSibling.textContent); };
+  window.aiCopyMessage = function(i) { if (aiHistory[i]) copy(aiHistory[i].content || ''); };
+  window.aiSuggest = function(btn) { var inp = el('ai-input'); inp.value = btn.textContent; aiAutoGrow(inp); inp.focus(); };
+
+  // ---------- Pemilih model ----------
+  function storeKey() { return 'aiBanggusModel_' + (loggedInUsername || ''); }
+  function findModel(id) { return models.filter(function(m) { return m.id === id; })[0] || null; }
+  window.aiSelectedModel = function() {
+    var saved = '';
+    try { saved = localStorage.getItem(storeKey()) || ''; } catch (e) {}
+    var m = findModel(saved);
+    return (m && !m.locked) ? m.id : defaultModel;
+  };
+  window.aiModelLabel = function(id) { var m = findModel(id); return m ? m.label : (id || ''); };
+  function renderModelButton() {
+    var b = el('ai-model-name');
+    if (b) b.textContent = window.aiModelLabel(window.aiSelectedModel()) || 'Pilih model';
+  }
+  window.aiSetModels = function(data) {
+    models = data.models || [];
+    defaultModel = data.defaultModel || '';
+    renderModelButton();
+    if (!el('ai-sheet').classList.contains('hide')) window.aiRenderSheet();
+  };
+  window.aiRenderSheet = function() {
+    var q = el('ai-model-search').value.toLowerCase();
+    var current = window.aiSelectedModel();
+    var rows = models.filter(function(m) { return (m.label + ' ' + m.id).toLowerCase().indexOf(q) !== -1; });
+    el('ai-model-list').innerHTML = rows.map(function(m) {
+      return '<button type="button" class="ai-model-item' + (m.id === current ? ' on' : '') + (m.locked ? ' locked' : '') + '" data-id="' + esc(m.id) + '" onclick="aiChooseModel(this.dataset.id)"><span><b>' + esc(m.label) + '</b><small>' + esc(m.id) + '</small></span>' + (m.vipOnly ? '<em>' + (m.locked ? '&#128274; VIP' : 'VIP') + '</em>' : '') + '</button>';
+    }).join('') || '<div class="ai-note">Tidak ada model.</div>';
+  };
+  window.aiToggleSheet = function(open) {
+    el('ai-sheet').classList.toggle('hide', !open);
+    if (open) { el('ai-model-search').value = ''; window.aiRenderSheet(); }
+  };
+  window.aiChooseModel = function(id) {
+    var m = findModel(id);
+    if (!m) return;
+    if (m.locked) return showToast('Model ' + m.label + ' khusus user VIP.', 'error', 3500);
+    try { localStorage.setItem(storeKey(), id); } catch (e) {}
+    renderModelButton();
+    window.aiToggleSheet(false);
+  };
+
+  // ---------- Pas dengan layar HP (termasuk saat keyboard muncul) ----------
+  function fit() {
+    var v = window.visualViewport, root = document.documentElement.style;
+    root.setProperty('--ai-vh', Math.round(v ? v.height : window.innerHeight) + 'px');
+    root.setProperty('--ai-top', Math.round(v ? v.offsetTop : 0) + 'px');
+    var box = el('ai-messages');
+    if (box && document.activeElement === el('ai-input')) box.scrollTop = box.scrollHeight;
+  }
+  window.aiFit = fit;
+  window.addEventListener('resize', fit);
+  window.addEventListener('orientationchange', fit);
+  if (window.visualViewport) { window.visualViewport.addEventListener('resize', fit); window.visualViewport.addEventListener('scroll', fit); }
+  fit();
+
+  // ---------- Panel admin: model AI ----------
+  function readForm() {
+    if (!adminData) return;
+    var s = adminData.settings;
+    s.defaultModel = el('aiadm-default').value;
+    s.thinking = el('aiadm-thinking').value;
+    s.webSearch = el('aiadm-search').checked;
+    s.fastOnly = el('aiadm-fast').checked;
+    s.freeOnly = el('aiadm-free').checked;
+  }
+  function renderDefaultOptions() {
+    var cur = adminData.settings.defaultModel;
+    el('aiadm-default').innerHTML = '<option value="">Otomatis</option>' + adminData.models.filter(function(m) { return m.enabled && !m.vipOnly; }).map(function(m) {
+      return '<option value="' + esc(m.id) + '"' + (m.id === cur ? ' selected' : '') + '>' + esc(m.label) + '</option>';
+    }).join('');
+  }
+  window.aiAdminRenderList = function() {
+    if (!adminData) return;
+    var q = '';
+    var on = adminData.models.filter(function(m) { return m.enabled; }).length;
+    var vip = adminData.models.filter(function(m) { return m.enabled && m.vipOnly; }).length;
+    el('aiadm-count').textContent = adminData.models.length + ' model, ' + on + ' aktif, ' + vip + ' khusus VIP';
+    el('aiadm-list').innerHTML = adminData.models.map(function(m, i) {
+      if ((m.label + ' ' + m.id).toLowerCase().indexOf(q) === -1) return '';
+      return '<div class="aiadm-row"><div class="aiadm-id">' + esc(m.id) + (m.custom ? ' (manual)' : '') + '</div>'
+        + '<input class="inp" maxlength="40" value="' + esc(m.customLabel) + '" placeholder="' + esc(m.label) + '" oninput="aiAdminSet(' + i + ',\'customLabel\',this.value)">'
+        + '<div class="aiadm-opts"><label><input type="checkbox"' + (m.enabled ? ' checked' : '') + ' onchange="aiAdminSet(' + i + ',\'enabled\',this.checked)"> Aktif</label>'
+        + '<label><input type="checkbox"' + (m.vipOnly ? ' checked' : '') + ' onchange="aiAdminSet(' + i + ',\'vipOnly\',this.checked)"> Khusus VIP</label>'
+        + '<button type="button" class="btn btn-ghost btn-xs" onclick="aiAdminTest(' + i + ',this)">Tes</button>'
+        + '<button type=\"button\" class=\"btn btn-ghost btn-xs\" style=\"color:var(--err);\" onclick=\"aiAdminDelete(' + i + ',this)\">Hapus</button></div></div>';
+    }).join('');
+  };
+  window.aiAdminSet = function(i, key, value) {
+    adminData.models[i][key] = value;
+    if (key === 'customLabel') return;
+    readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+  };
+  window.aiAdminAdd = function() {
+    if (!adminData) return;
+    var inp = el('aiadm-new'), id = inp.value.trim().replace(/^models\//, '');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,99}$/.test(id)) return showToast('ID model tidak valid', 'error');
+    if (adminData.models.some(function(m) { return m.id === id; })) return showToast('Model sudah ada', 'error');
+    adminData.models.unshift({ id: id, label: id, customLabel: '', enabled: true, vipOnly: true, custom: true });
+    inp.value = '';
+    readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+    showToast('Ditambahkan. Tekan Simpan.', 'info');
+  };
+  window.aiAdminTest = async function(i, btn) {
+    btn.disabled = true; btn.textContent = '...';
+    try {
+      var res = await fetch('/api/admin/ai-models/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), model: adminData.models[i].id }) });
+      var data = await res.json();
+      showToast(data.message, data.success ? 'success' : 'error', 4500);
+      if (data.result === 'broken') {
+        var gone = adminData.models.splice(i, 1)[0];
+        adminData.removed = (adminData.removed || []).concat({ id: gone.id, reason: data.message.split(': ').pop() });
+      }
+      readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+      return;
+    } catch (e) { showToast('Tes gagal', 'error'); }
+    btn.disabled = false; btn.textContent = 'Tes';
+  };
+  window.aiAdminCheckAll = async function() {
+    if (!adminData) return;
+    if (!window.confirm('Tes ' + adminData.models.length + ' model satu per satu? Tiap tes memakai 1 request kuota. Simpan dulu kalau ada perubahan.')) return;
+    var btn = el('aiadm-check'), ids = adminData.models.map(function(m) { return m.id; });
+    var count = { ok: 0, broken: 0, unknown: 0 };
+    btn.disabled = true;
+    for (var i = 0; i < ids.length; i++) {
+      btn.textContent = 'Mengecek ' + (i + 1) + '/' + ids.length + '...';
+      try {
+        var res = await fetch('/api/admin/ai-models/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), model: ids[i] }) });
+        var data = await res.json();
+        count[data.result || 'unknown']++;
+      } catch (e) { count.unknown++; }
+      await new Promise(function(done) { setTimeout(done, 1500); });
+    }
+    btn.disabled = false; btn.textContent = 'Cek semua model';
+    showToast(count.ok + ' bisa dipakai, ' + count.broken + ' dihapus, ' + count.unknown + ' belum pasti', 'info', 6000);
+    window.loadAdminAiModels(true);
+  };
+  // Hapus permanen: model hilang dari daftar dan tidak muncul lagi walau API key masih menyediakannya.
+  window.aiAdminDelete = async function(i, btn) {
+    var m = adminData && adminData.models[i];
+    if (!m) return;
+    if (!window.confirm('Hapus model ' + m.label + ' (' + m.id + ') secara permanen?')) return;
+    btn.disabled = true;
+    try {
+      var res = await fetch('/api/admin/ai-models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), deleteModel: m.id }) });
+      var data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Gagal menghapus');
+      adminData.models.splice(i, 1);
+      readForm(); renderDefaultOptions(); window.aiAdminRenderList();
+      showToast('Model ' + m.id + ' dihapus', 'success');
+    } catch (e) { showToast(e.message, 'error', 4500); btn.disabled = false; }
+  };
+  function fillAdmin(data) {
+    adminData = data;
+    var s = data.settings;
+    el('aiadm-thinking').value = s.thinking;
+    el('aiadm-search').checked = s.webSearch;
+    el('aiadm-fast').checked = !!s.fastOnly;
+    window.aiAdminFastToggle();
+    el('aiadm-free').checked = s.freeOnly;
+    el('aiadm-source').textContent = data.source === 'apikey' ? 'Daftar diambil langsung dari API key.' : 'Daftar dari API key gagal diambil (' + data.error + '). Yang tampil daftar cadangan; tekan Muat ulang atau tambah ID manual.';
+    renderDefaultOptions();
+    window.aiAdminRenderList();
+  }
+  window.loadAdminAiModels = async function(refresh) {
+    if (!isAdminUser || !el('aiadm-list')) return;
+    adminData = null;
+    el('aiadm-list').textContent = 'Memuat...';
+    try {
+      var res = await fetch('/api/admin/ai-models?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(token()) + (refresh ? '&refresh=1' : ''));
+      var data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Gagal');
+      fillAdmin(data);
+    } catch (e) { el('aiadm-list').textContent = 'Gagal memuat model: ' + e.message; }
+  };
+  window.aiAdminFastToggle = function() {
+    var fast = el('aiadm-fast').checked;
+    el('aiadm-thinking').disabled = fast;
+    el('aiadm-search').disabled = fast;
+    el('aiadm-intel-state').textContent = fast ? 'Mode cepat aktif: tingkat berpikir dikunci rendah dan pencarian Google dimatikan.' : '';
+  };
+  // Menerapkan pengaturan kecerdasan saja, tanpa menyimpan perubahan daftar model.
+  window.aiAdminApplyIntelligence = async function() {
+    if (!adminData) return;
+    var btn = el('aiadm-apply');
+    btn.disabled = true;
+    var intelligence = { defaultModel: el('aiadm-default').value, thinking: el('aiadm-thinking').value, fastOnly: el('aiadm-fast').checked, webSearch: el('aiadm-search').checked };
+    try {
+      var res = await fetch('/api/admin/ai-models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), applyIntelligence: true, intelligence: intelligence }) });
+      var data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Gagal menerapkan');
+      adminData.settings.defaultModel = data.settings.defaultModel;
+      adminData.settings.thinking = data.settings.thinking;
+      adminData.settings.webSearch = data.settings.webSearch;
+      adminData.settings.fastOnly = data.settings.fastOnly;
+      renderDefaultOptions();
+      el('aiadm-thinking').value = data.settings.thinking;
+      el('aiadm-search').checked = data.settings.webSearch;
+      el('aiadm-fast').checked = data.settings.fastOnly;
+      window.aiAdminFastToggle();
+      showToast(data.settings.fastOnly ? 'Kecerdasan AI diterapkan: mode respon cepat aktif' : 'Kecerdasan AI diterapkan', 'success');
+    } catch (e) { showToast(e.message, 'error', 4500); }
+    btn.disabled = false;
+  };
+  window.aiAdminSave = async function() {
+    if (!adminData) return;
+    readForm();
+    var settings = Object.assign({}, adminData.settings, { models: adminData.models.map(function(m) { return { id: m.id, enabled: m.enabled, vipOnly: m.vipOnly, custom: m.custom, label: m.customLabel }; }) });
+    var btn = el('aiadm-save');
+    btn.disabled = true;
+    try {
+      var res = await fetch('/api/admin/ai-models', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: loggedInUsername, token: token(), settings: settings }) });
+      var data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Gagal menyimpan');
+      fillAdmin(data);
+      showToast('Pengaturan model disimpan', 'success');
+    } catch (e) { showToast(e.message, 'error', 4500); }
+    btn.disabled = false;
+  };
+}
+
 // ==========================================
 // HTML TEMPLATE
 // ==========================================
@@ -1692,13 +2725,13 @@ const htmlTemplate = `<!DOCTYPE html>
 <title>AM PREMIUM • BANGGUS</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&family=Bangers&family=Comic+Neue:wght@400;700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg-0: #0a0a0f; --bg-1: #12121a; --bg-2: #1a1a24;
     --line: #26262f; --line-2: #33333f;
     --text-0: #f0f0f5; --text-1: #a8a8b8; --text-2: #6c6c7c;
-    --accent: #8b7cf6; --accent-2: #6d5ce6; --accent-soft: rgba(139,124,246,0.12);
+    --accent: #3b7de6; --accent-2: #2f6cc7; --accent-soft: rgba(59,125,230,0.12);
     --ok: #4ade80; --ok-soft: rgba(74,222,128,0.12);
     --warn: #fbbf24; --warn-soft: rgba(251,191,36,0.12);
     --err: #f87171; --err-soft: rgba(248,113,113,0.12);
@@ -1706,15 +2739,15 @@ const htmlTemplate = `<!DOCTYPE html>
   }
   * { -webkit-tap-highlight-color: transparent; box-sizing: border-box; }
   html, body { width:100%; max-width:100%; overflow-x:hidden; margin:0; padding:0; background:var(--bg-0); color:var(--text-0); font-family:'Inter',system-ui,sans-serif; font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; }
-  body { background-image: linear-gradient(rgba(139,124,246,0.015) 1px, transparent 1px), linear-gradient(90deg, rgba(139,124,246,0.015) 1px, transparent 1px); background-size: 32px 32px; min-height:100vh; }
+  body { background-image: linear-gradient(rgba(59,125,230,0.015) 1px, transparent 1px), linear-gradient(90deg, rgba(59,125,230,0.015) 1px, transparent 1px); background-size: 32px 32px; min-height:100vh; }
   .mono { font-family:'IBM Plex Mono','Courier New',monospace; }
-  .display-font { font-family:'Space Grotesk',sans-serif; letter-spacing:-0.02em; }
+  .display-font { font-family:'Inter',system-ui,sans-serif; letter-spacing:-0.02em; }
   .app-shell { width:100%; max-width:520px; margin:0 auto; min-height:100vh; display:flex; flex-direction:column; padding:12px; position:relative; }
   .card { background:var(--bg-1); border:1px solid var(--line); border-radius:14px; padding:16px; position:relative; }
   .card-elevated { background:linear-gradient(180deg,var(--bg-2) 0%,var(--bg-1) 100%); border:1px solid var(--line-2); border-radius:14px; padding:16px; }
   .topbar { display:flex; align-items:center; justify-content:space-between; padding:4px 0 16px 0; }
   .brand-mark { width:36px; height:36px; border-radius:10px; background:linear-gradient(135deg,var(--accent),var(--accent-2)); display:flex; align-items:center; justify-content:center; font-weight:900; font-size:18px; color:white; box-shadow:0 4px 14px rgba(109,92,230,0.35); overflow:hidden; }
-  .brand-text { font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:15px; letter-spacing:-0.01em; }
+  .brand-text { font-family:'Inter',system-ui,sans-serif; font-weight:700; font-size:15px; letter-spacing:-0.01em; }
   .brand-sub { font-size:10px; color:var(--text-2); letter-spacing:0.08em; text-transform:uppercase; font-weight:600; margin-top:1px; }
   .inp { width:100%; padding:11px 14px; background:var(--bg-0); border:1px solid var(--line-2); border-radius:10px; color:var(--text-0); font-size:13px; font-family:inherit; outline:none; transition:border-color 0.15s, box-shadow 0.15s; }
   .inp:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
@@ -1748,13 +2781,13 @@ const htmlTemplate = `<!DOCTYPE html>
   .badge-err { background:var(--err-soft); color:var(--err); border:1px solid rgba(248,113,113,0.25); }
   .badge-warn { background:var(--warn-soft); color:var(--warn); border:1px solid rgba(251,191,36,0.25); }
   .badge-info { background:var(--info-soft); color:var(--info); border:1px solid rgba(96,165,250,0.25); }
-  .badge-accent { background:var(--accent-soft); color:var(--accent); border:1px solid rgba(139,124,246,0.25); }
+  .badge-accent { background:var(--accent-soft); color:var(--accent); border:1px solid rgba(59,125,230,0.25); }
   .badge-muted { background:var(--bg-2); color:var(--text-1); border:1px solid var(--line-2); }
   #nav-drawer { position:fixed; top:0; bottom:0; right:0; width:86%; max-width:340px; background:var(--bg-1); border-left:1px solid var(--line-2); z-index:50; transform:translateX(105%); transition:transform 0.25s cubic-bezier(0.32,0.72,0,1); display:flex; flex-direction:column; padding:16px; overflow-y:auto; }
   #nav-drawer.open { transform:translateX(0); }
   .nav-link { display:flex; align-items:center; gap:10px; width:100%; padding:10px 12px; border-radius:9px; background:transparent; color:var(--text-1); font-size:13px; font-weight:500; border:1px solid transparent; cursor:pointer; text-align:left; font-family:inherit; transition:background 0.12s, color 0.12s, border-color 0.12s; }
   .nav-link:hover { background:var(--bg-2); color:var(--text-0); }
-  .nav-link.active { background:var(--accent-soft); color:var(--accent); border-color:rgba(139,124,246,0.3); font-weight:600; }
+  .nav-link.active { background:var(--accent-soft); color:var(--accent); border-color:rgba(59,125,230,0.3); font-weight:600; }
   .nav-link.orders-nav.active { background:rgba(96,165,250,0.12); color:#7dd3fc; border-color:rgba(96,165,250,0.3); }
   .nav-section-label { font-size:10px; font-weight:700; color:var(--text-2); text-transform:uppercase; letter-spacing:0.1em; padding:14px 12px 6px 12px; }
   .stat { background:var(--bg-2); border:1px solid var(--line-2); border-radius:10px; padding:11px 13px; display:flex; align-items:center; justify-content:space-between; }
@@ -1896,171 +2929,142 @@ const htmlTemplate = `<!DOCTYPE html>
   .notif-toggle svg { width:14px; height:14px; }
 
   /* ============================================================
-     TEMA KOMIK (POP-ART) - hanya tampilan, semua fitur tetap sama
+     Tema: gelap netral, satu warna aksen, tanpa dekorasi berlebih
      ============================================================ */
   :root {
-    --bg-0: #140f3a; --bg-1: #211a5a; --bg-2: #2c2475;
-    --line: #07041c; --line-2: #07041c;
-    --text-0: #fff8e7; --text-1: #e4dcc0; --text-2: #a9a1d6;
-    --accent: #ffd23f; --accent-2: #ffb700; --accent-soft: rgba(255,210,63,0.16);
-    --ok: #3ddc84; --ok-soft: rgba(61,220,132,0.16);
-    --warn: #ff9f1c; --warn-soft: rgba(255,159,28,0.18);
-    --err: #ff4d6d; --err-soft: rgba(255,77,109,0.18);
-    --info: #4cc9f0; --info-soft: rgba(76,201,240,0.16);
-    --ink: #07041c;
+    --bg-0: #0e1013; --bg-1: #15181d; --bg-2: #1b1f26;
+    --line: #232832; --line-2: #2d333f;
+    --text-0: #e8ebf0; --text-1: #a4acba; --text-2: #727b8a;
+    --accent: #3b7de6; --accent-2: #2f6cc7; --accent-soft: rgba(59,125,230,0.14);
+    --ok: #4cbf8b; --ok-soft: rgba(76,191,139,0.12);
+    --warn: #e0a63c; --warn-soft: rgba(224,166,60,0.12);
+    --err: #e8686a; --err-soft: rgba(232,104,106,0.12);
+    --info: #5aa6e0; --info-soft: rgba(90,166,224,0.12);
   }
-  html, body { font-family:'Comic Neue','Comic Sans MS',system-ui,sans-serif; font-size:14.5px; font-weight:700; }
-  body {
-    background-color:#140f3a;
-    background-image:
-      radial-gradient(rgba(255,210,63,0.16) 1.6px, transparent 2px),
-      radial-gradient(rgba(255,77,109,0.12) 1.4px, transparent 1.8px),
-      linear-gradient(180deg, #1b1450 0%, #140f3a 60%, #0d0a2b 100%);
-    background-size:16px 16px, 16px 16px, 100% 100%;
-    background-position:0 0, 8px 8px, 0 0;
-    background-attachment:fixed;
-  }
-  .display-font, .brand-text, .section-head, .stat-label, .nav-section-label, .btn, .badge, .field-label, .poll-title, .toast, .brand-sub {
-    font-family:'Bangers','Comic Neue',cursive; letter-spacing:0.06em; font-weight:400;
-  }
-  .brand-text { font-size:22px; color:var(--accent); text-shadow:2px 2px 0 var(--ink), 3px 3px 0 var(--err); }
-  .brand-sub { font-size:12px; color:var(--text-0); }
-  .brand-mark { background:var(--accent); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--err); transform:rotate(-6deg); }
-  .brand-mark svg { stroke:var(--ink); }
-  .brand-mark span { color:var(--ink) !important; font-family:'Bangers',cursive; }
-  .display-font { color:var(--accent) !important; font-size:30px !important; text-shadow:3px 3px 0 var(--ink), 4px 4px 0 var(--err); }
+  html, body { font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif; font-size:14px; font-weight:400; line-height:1.55; }
+  body { background:var(--bg-0); background-image:none; }
+  b, strong { font-weight:600; }
+  .display-font, .brand-text, .section-head, .stat-label, .nav-section-label, .btn, .badge, .field-label, .poll-title, .toast, .brand-sub { font-family:'Inter',system-ui,sans-serif; }
 
-  .card, .card-elevated {
-    background:var(--bg-1); border:3px solid var(--ink); border-radius:14px;
-    box-shadow:5px 5px 0 var(--ink), 5px 5px 0 2px rgba(255,210,63,0.55);
-    animation:comicPop 0.35s cubic-bezier(0.34,1.56,0.64,1);
-  }
-  .card-elevated { background:linear-gradient(135deg, #2c2475 0%, #211a5a 100%); position:relative; }
-  @keyframes comicPop { 0% { opacity:0; transform:scale(0.94) rotate(-0.6deg); } 100% { opacity:1; transform:scale(1) rotate(0); } }
+  .app-shell { padding:16px 14px 28px; }
+  .topbar { padding:2px 0 18px; }
+  .brand-mark { width:34px; height:34px; border-radius:8px; background:var(--accent); box-shadow:none; }
+  .brand-mark svg { stroke:#fff; }
+  .brand-text { font-size:15px; font-weight:600; letter-spacing:0; color:var(--text-0); text-shadow:none; }
+  .brand-sub { font-size:11px; font-weight:400; letter-spacing:0; text-transform:none; color:var(--text-2); }
+  .display-font { font-size:22px !important; font-weight:600; letter-spacing:-0.01em; color:var(--text-0) !important; text-shadow:none; }
 
-  #auth-view::before {
-    content:'NEW ISSUE #1!'; position:absolute; top:-14px; right:-6px; padding:4px 12px;
-    background:var(--err); color:#fff; border:3px solid var(--ink); border-radius:8px;
-    font-family:'Bangers',cursive; letter-spacing:0.08em; font-size:14px; transform:rotate(5deg);
-    box-shadow:3px 3px 0 var(--ink); z-index:2;
-  }
-  #auth-view h1::after { content:' POW!'; color:var(--err); }
-  #terminal-view > .card:first-of-type, #terminal-view > div:nth-child(2) { position:relative; }
+  .card, .card-elevated { background:var(--bg-1); border:1px solid var(--line); border-radius:12px; box-shadow:none; animation:none; padding:18px; }
+  .card-elevated { background:var(--bg-1); border-color:var(--line-2); }
 
-  .inp { background:#120d33; border:3px solid var(--ink); border-radius:10px; color:var(--text-0); font-family:'Comic Neue',sans-serif; font-weight:700; box-shadow:inset 2px 2px 0 rgba(255,255,255,0.06); }
-  .inp:focus { border-color:var(--accent); box-shadow:3px 3px 0 var(--accent); }
-  .inp.mono { font-family:'IBM Plex Mono',monospace; font-weight:600; }
-  label.field-label { color:var(--accent); font-size:13px; }
+  .inp { background:var(--bg-0); border:1px solid var(--line-2); border-radius:8px; font-weight:400; padding:10px 12px; }
+  .inp:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+  .inp.mono { font-weight:400; }
+  label.field-label { color:var(--text-1); font-size:12px; font-weight:500; text-transform:none; letter-spacing:0; margin-bottom:6px; }
 
-  .btn {
-    color:var(--ink); background:var(--accent); border:3px solid var(--ink); border-radius:10px;
-    box-shadow:4px 4px 0 var(--ink); text-transform:uppercase; font-size:15px; letter-spacing:0.07em;
-    transition:transform 0.08s, box-shadow 0.08s, background 0.12s;
-  }
-  .btn:hover:not(:disabled) { background:#ffe27a; transform:translate(-1px,-1px) rotate(-0.6deg); box-shadow:5px 5px 0 var(--ink); }
-  .btn:active:not(:disabled) { transform:translate(3px,3px); box-shadow:1px 1px 0 var(--ink); }
-  .btn-ghost { background:var(--bg-2); color:var(--text-0); border-color:var(--ink); }
-  .btn-ghost:hover:not(:disabled) { background:#3a3190; }
-  .btn-ok { background:var(--ok); color:var(--ink); }
-  .btn-ok:hover:not(:disabled) { background:#6af0a6; }
-  .btn-err { background:var(--err); color:#fff; text-shadow:1px 1px 0 var(--ink); }
-  .btn-err:hover:not(:disabled) { background:#ff7a92; }
-  .btn-info { background:var(--info); color:var(--ink); }
-  .btn-info:hover:not(:disabled) { background:#86dbf5; }
-  .btn-warn { background:var(--warn); color:var(--ink); }
-  .btn-hd { background:linear-gradient(135deg,#22d3ee,#6366f1); color:#fff; text-shadow:1px 1px 0 var(--ink); }
-  .btn-sm { font-size:14px; }
-  .btn-xs { font-size:12.5px; box-shadow:2px 2px 0 var(--ink); border-width:2.5px; }
-  .btn-loading::after { border-color:rgba(7,4,28,0.3); border-top-color:var(--ink); }
-  .user-filter-btn[style*="var(--accent)"] { color:var(--ink) !important; }
+  .btn { background:var(--accent); color:#fff; border:1px solid transparent; border-radius:8px; box-shadow:none; text-transform:none; font-size:13px; font-weight:500; letter-spacing:0; padding:10px 16px; transition:background 0.15s, border-color 0.15s; }
+  .btn:hover:not(:disabled) { background:var(--accent-2); transform:none; box-shadow:none; }
+  .btn:active:not(:disabled) { transform:none; box-shadow:none; background:var(--accent-2); }
+  .btn:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .btn-ghost { background:transparent; color:var(--text-0); border:1px solid var(--line-2); }
+  .btn-ghost:hover:not(:disabled) { background:var(--bg-2); border-color:var(--line-2); }
+  .btn-ok { background:var(--ok); color:#07241a; }
+  .btn-ok:hover:not(:disabled) { background:#43ae7d; }
+  .btn-err { background:var(--err); color:#fff; text-shadow:none; }
+  .btn-err:hover:not(:disabled) { background:#d65b5d; }
+  .btn-info { background:var(--info); color:#07202f; }
+  .btn-info:hover:not(:disabled) { background:#4c96cd; }
+  .btn-warn { background:var(--warn); color:#2b1d00; }
+  .btn-warn:hover:not(:disabled) { background:#cc9534; }
+  .btn-hd { background:#1c8da8; color:#fff; text-shadow:none; }
+  .btn-hd:hover:not(:disabled) { background:#177b93; filter:none; }
+  .btn-sm { font-size:12.5px; padding:7px 12px; }
+  .btn-xs { font-size:11.5px; box-shadow:none; border-width:1px; padding:5px 10px; }
+  .btn-loading::after { border-color:rgba(255,255,255,0.3); border-top-color:#fff; }
+  .user-filter-btn[style*="var(--accent)"] { color:#fff !important; }
 
-  .badge { border:2px solid var(--ink); border-radius:8px; box-shadow:2px 2px 0 var(--ink); font-size:12px; }
-  .badge-ok { background:var(--ok); color:var(--ink); }
-  .badge-err { background:var(--err); color:#fff; }
-  .badge-warn { background:var(--warn); color:var(--ink); }
-  .badge-info { background:var(--info); color:var(--ink); }
-  .badge-accent { background:var(--accent); color:var(--ink); }
-  .badge-muted { background:var(--bg-2); color:var(--text-0); }
-  .online-pill { background:var(--ok); color:var(--ink); border:2.5px solid var(--ink); box-shadow:2px 2px 0 var(--ink); font-family:'Bangers',cursive; letter-spacing:0.06em; font-size:13px; }
-  .online-pill .online-dot { background:var(--ink); box-shadow:none; }
+  .badge { border-radius:6px; box-shadow:none; font-size:11px; font-weight:500; letter-spacing:0; }
+  .badge-ok { background:var(--ok-soft); color:var(--ok); border:1px solid rgba(76,191,139,0.25); }
+  .badge-err { background:var(--err-soft); color:var(--err); border:1px solid rgba(232,104,106,0.25); }
+  .badge-warn { background:var(--warn-soft); color:var(--warn); border:1px solid rgba(224,166,60,0.25); }
+  .badge-info { background:var(--info-soft); color:var(--info); border:1px solid rgba(90,166,224,0.25); }
+  .badge-accent { background:var(--accent-soft); color:var(--accent); border:1px solid rgba(59,125,230,0.3); }
+  .badge-muted { background:var(--bg-2); color:var(--text-1); border:1px solid var(--line-2); }
+  .online-pill { background:var(--ok-soft); color:var(--ok); border:1px solid rgba(76,191,139,0.3); box-shadow:none; font-family:inherit; font-size:11.5px; font-weight:500; letter-spacing:0; }
+  .online-pill .online-dot, .online-dot { background:var(--ok); box-shadow:none; animation:none; }
 
-  #nav-drawer { background:var(--bg-1); border-left:4px solid var(--ink); box-shadow:-6px 0 0 rgba(255,210,63,0.45); }
-  .nav-link { color:var(--text-0); border:2.5px solid transparent; border-radius:10px; font-family:'Bangers',cursive; letter-spacing:0.06em; font-size:16px; font-weight:400; }
-  .nav-link:hover { background:var(--bg-2); border-color:var(--ink); transform:translateX(3px) rotate(-0.5deg); }
-  .nav-link.active { background:var(--accent); color:var(--ink); border-color:var(--ink); box-shadow:3px 3px 0 var(--ink); }
-  .nav-link.orders-nav.active { background:var(--info); color:var(--ink); }
-  .nav-link.hd-nav.active { background:#22d3ee; color:var(--ink); }
-  .nav-section-label { color:var(--err); font-size:14px; }
+  #nav-drawer { background:var(--bg-1); border-left:1px solid var(--line-2); box-shadow:none; }
+  .nav-link { color:var(--text-1); border:1px solid transparent; border-radius:8px; font-family:inherit; font-size:13px; font-weight:500; letter-spacing:0; }
+  .nav-link:hover { background:var(--bg-2); color:var(--text-0); border-color:transparent; transform:none; }
+  .nav-link.active { background:var(--accent-soft); color:var(--accent); border-color:transparent; box-shadow:none; font-weight:600; }
+  .nav-link.orders-nav.active { background:var(--info-soft); color:var(--info); }
+  .nav-link.hd-nav.active { background:rgba(28,141,168,0.14); color:#4fb8d0; }
+  .nav-section-label { color:var(--text-2); font-size:10.5px; font-weight:600; letter-spacing:0.08em; }
 
-  .stat { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); }
-  .stat-label { color:var(--accent); font-size:12.5px; }
-  .stat-value { font-family:'Bangers',cursive; font-weight:400; letter-spacing:0.05em; font-size:20px; }
-  .divider { height:0; background:none; border-top:3px dashed rgba(255,210,63,0.5); }
-  .section-head { color:var(--accent); font-size:16px; text-shadow:2px 2px 0 var(--ink); }
+  .stat { background:var(--bg-2); border:1px solid var(--line-2); border-radius:10px; box-shadow:none; }
+  .stat-label { color:var(--text-2); font-size:11px; font-weight:500; text-transform:none; letter-spacing:0; }
+  .stat-value { font-family:'IBM Plex Mono',ui-monospace,monospace; font-weight:600; letter-spacing:0; font-size:15px; }
+  .divider { height:1px; background:var(--line); border-top:none; }
+  .section-head { color:var(--text-1); font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; text-shadow:none; }
 
-  .toast { border:3px solid var(--ink) !important; box-shadow:5px 5px 0 var(--ink); font-size:15px; border-radius:14px; }
-  .toast-success { background:var(--ok); color:var(--ink); }
-  .toast-error { background:var(--err); color:#fff; text-shadow:1px 1px 0 var(--ink); }
-  .toast-info { background:var(--accent); color:var(--ink); }
-  .toast-order { background:var(--info); color:var(--ink); }
+  .toast { border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,0.35); font-size:13px; font-weight:500; }
+  .toast-success { background:#15261f; color:#b6e8d0; border:1px solid #28523f !important; }
+  .toast-error { background:#2a1719; color:#f4c3c4; border:1px solid #5a2c2f !important; text-shadow:none; }
+  .toast-info { background:#151d2b; color:#c3d6f4; border:1px solid #2a3f63 !important; }
+  .toast-order { background:#11222c; color:#bfe0f2; border:1px solid #26495c !important; }
 
-  .prog { height:14px; background:#120d33; border:2.5px solid var(--ink); border-radius:999px; }
-  .prog-fill { background:repeating-linear-gradient(45deg, var(--accent), var(--accent) 8px, var(--accent-2) 8px, var(--accent-2) 16px); }
-  .dropzone, #hd-dropzone { border:3px dashed var(--accent) !important; border-radius:12px; }
-  .dropzone:hover, .dropzone.dragover { background:var(--accent-soft); }
+  .prog { height:6px; background:var(--bg-0); border:none; border-radius:999px; }
+  .prog-fill { background:var(--accent); }
+  .dropzone, #hd-dropzone { border:1.5px dashed var(--line-2) !important; border-radius:10px; }
+  .dropzone:hover, .dropzone.dragover { background:var(--accent-soft); border-color:var(--accent) !important; }
 
-  /* Chat: balon bicara komik */
-  .chat-wrap { background:#120d33; border:3px solid var(--ink); border-radius:14px; box-shadow:4px 4px 0 var(--ink); }
-  .chat-msg { border:2.5px solid var(--ink); box-shadow:3px 3px 0 var(--ink); font-size:14px; position:relative; }
-  .chat-msg-them { background:#fff8e7; color:var(--ink); border-radius:16px 16px 16px 3px; }
-  .chat-msg-them .chat-msg-header, .chat-msg-them .chat-time { color:var(--ink); }
-  .chat-msg-me { background:var(--accent); color:var(--ink); border-radius:16px 16px 3px 16px; }
-  .chat-msg-poll { background:var(--bg-2); color:var(--text-0); border-color:var(--ink); border-radius:14px; }
-  .chat-msg-header { font-family:'Bangers',cursive; letter-spacing:0.05em; font-weight:400; font-size:13px; }
-  .chat-input-bar { background:var(--bg-1); border-top:3px solid var(--ink); }
-  .chat-input-bar button { background:var(--err); border:3px solid var(--ink); box-shadow:3px 3px 0 var(--ink); color:#fff; }
-  .chat-input-bar button:hover { background:#ff7a92; }
-  .react-chip { border:2px solid var(--ink); background:var(--bg-2); color:var(--text-0); box-shadow:2px 2px 0 var(--ink); }
-  .chat-msg-them .react-chip { background:#ffe9b0; color:var(--ink); }
-  .react-chip.mine { background:var(--accent); color:var(--ink); }
-  .react-picker { background:var(--bg-1); border:2.5px solid var(--ink); box-shadow:3px 3px 0 var(--ink); }
-  .poll-opt { border:2.5px solid var(--ink); background:#120d33; box-shadow:2px 2px 0 var(--ink); }
+  .chat-wrap { background:var(--bg-0); border:1px solid var(--line-2); border-radius:12px; box-shadow:none; }
+  .chat-msg { border:1px solid transparent; box-shadow:none; font-size:13px; }
+  .chat-msg-them { background:var(--bg-2); color:var(--text-0); border-color:var(--line-2); border-radius:12px 12px 12px 4px; }
+  .chat-msg-them .chat-msg-header, .chat-msg-them .chat-time { color:var(--text-1); }
+  .chat-msg-me { background:var(--accent); color:#fff; border-radius:12px 12px 4px 12px; }
+  .chat-msg-poll { background:var(--bg-2); color:var(--text-0); border:1px solid var(--line-2); border-radius:12px; }
+  .chat-msg-header { font-family:inherit; letter-spacing:0; font-weight:600; font-size:11.5px; }
+  .chat-input-bar { background:var(--bg-1); border-top:1px solid var(--line-2); }
+  .chat-input-bar button { background:var(--accent); border:none; box-shadow:none; color:#fff; border-radius:8px; }
+  .chat-input-bar button:hover { background:var(--accent-2); }
+  .react-chip { border:1px solid rgba(127,127,127,0.35); background:rgba(127,127,127,0.14); color:inherit; box-shadow:none; }
+  .chat-msg-them .react-chip { background:rgba(127,127,127,0.14); color:var(--text-0); }
+  .react-chip.mine { background:rgba(127,127,127,0.3); color:inherit; }
+  .react-picker { background:var(--bg-0); border:1px solid var(--line-2); box-shadow:none; }
+  .poll-opt { border:1px solid var(--line-2); background:var(--bg-0); box-shadow:none; }
   .poll-opt.chosen { border-color:var(--accent); }
-  .poll-fill { background:rgba(255,210,63,0.3); }
-  .poll-form { border:3px solid var(--ink); box-shadow:3px 3px 0 var(--ink); }
-  .poll-admin-btn { border:2.5px solid var(--ink); background:var(--bg-2); color:var(--text-0); box-shadow:2px 2px 0 var(--ink); }
+  .poll-fill { background:var(--accent-soft); }
+  .poll-form { border:1px solid var(--line-2); box-shadow:none; }
+  .poll-admin-btn { border:1px solid var(--line-2); background:var(--bg-0); color:var(--text-1); box-shadow:none; }
 
-  .opt-row, .hist-item, .shop-item { border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); }
-  .opt-row:hover { background:#3a3190; transform:translate(-1px,-1px); }
-  .opt-row.selected { border-color:var(--accent); background:var(--accent-soft); box-shadow:3px 3px 0 var(--accent); }
-  .shop-item:hover { border-color:var(--accent); transform:translate(-2px,-2px) rotate(-0.5deg); box-shadow:5px 5px 0 var(--accent); }
-  .hist-item-order-id { background:var(--info); color:var(--ink); border:2px solid var(--ink); }
-  .link-line { border:2.5px solid var(--ink); background:#120d33; }
-  .countdown-cell { border:3px solid var(--ink); box-shadow:2px 2px 0 var(--ink); }
-  .countdown-num { font-family:'Bangers',cursive; font-weight:400; font-size:24px; }
-  .hd-compare { border:3px solid var(--ink); box-shadow:4px 4px 0 var(--ink); }
-  .hd-tag { border:2px solid var(--ink); font-family:'Bangers',cursive; font-weight:400; letter-spacing:0.06em; }
-  .notif-toggle { border:2.5px solid var(--ink); box-shadow:2px 2px 0 var(--ink); font-family:'Bangers',cursive; letter-spacing:0.06em; font-weight:400; font-size:13px; color:var(--text-0); }
-  .notif-toggle.active { background:var(--ok); color:var(--ink); }
-  .notif-toggle.blocked { background:var(--err); color:#fff; }
-  #tab-indicator { background:var(--err) !important; border:2.5px solid var(--ink); box-shadow:2px 2px 0 var(--ink); }
-  #tab-login-btn, #tab-reg-btn { font-family:'Bangers',cursive !important; letter-spacing:0.08em; font-weight:400 !important; font-size:15px !important; }
-  #auth-view [style*="border:1px solid var(--line-2); border-radius:10px; padding:3px"] { border:3px solid var(--ink) !important; background:#120d33 !important; }
-  #offline-banner { border:3px solid var(--ink) !important; box-shadow:3px 3px 0 var(--ink); font-family:'Bangers',cursive; letter-spacing:0.06em; font-size:15px; }
+  .opt-row, .hist-item, .shop-item { border:1px solid var(--line-2); border-radius:10px; box-shadow:none; }
+  .opt-row:hover { background:var(--bg-2); border-color:var(--line-2); transform:none; }
+  .opt-row.selected { border-color:var(--accent); background:var(--accent-soft); box-shadow:none; }
+  .shop-item:hover { border-color:var(--accent); transform:none; box-shadow:none; }
+  .hist-item-order-id { background:var(--info-soft); color:var(--info); border:none; }
+  .link-line { border:1px solid var(--line-2); background:var(--bg-0); }
+  .countdown-cell { border:1px solid var(--line-2); box-shadow:none; }
+  .countdown-num { font-family:'IBM Plex Mono',ui-monospace,monospace; font-weight:600; font-size:18px; }
+  .hd-compare { border:1px solid var(--line-2); box-shadow:none; }
+  .hd-tag { border:none; font-family:inherit; font-weight:500; letter-spacing:0; }
+  .notif-toggle { border:1px solid var(--line-2); box-shadow:none; font-family:inherit; font-weight:500; letter-spacing:0; font-size:12px; color:var(--text-1); }
+  .notif-toggle.active { background:var(--ok-soft); color:var(--ok); }
+  .notif-toggle.blocked { background:var(--err-soft); color:var(--err); }
+  #tab-indicator { background:var(--accent) !important; border:none; box-shadow:none; }
+  #tab-login-btn, #tab-reg-btn { font-family:inherit !important; letter-spacing:0; font-weight:500 !important; font-size:13px !important; }
+  #auth-view [style*="border:1px solid var(--line-2); border-radius:10px; padding:3px"] { background:var(--bg-0) !important; }
+  #offline-banner { border:1px solid var(--err) !important; box-shadow:none; font-family:inherit; letter-spacing:0; font-size:13px; }
   #main-display-video { border-radius:10px; }
-  #terminal-view > div[style*="height:150px"] { border:4px solid var(--ink) !important; box-shadow:5px 5px 0 var(--err); border-radius:12px !important; }
 
-  /* Info-box inline bergaya komik */
-  [style*="border-radius:9px"][style*="padding:11px"], [style*="border-radius:11px"][style*="padding:13px"], [style*="border-radius:10px"][style*="padding:10px 12px"] { border-width:2.5px !important; }
-
-  ::-webkit-scrollbar { width:9px; height:9px; }
-  ::-webkit-scrollbar-track { background:var(--bg-0); }
-  ::-webkit-scrollbar-thumb { background:var(--accent); border:2px solid var(--ink); border-radius:999px; }
-  ::-webkit-scrollbar-thumb:hover { background:var(--accent-2); }
-  ::selection { background:var(--err); color:#fff; }
-  @media (prefers-reduced-motion: reduce) { .card, .card-elevated { animation:none; } .btn, .nav-link, .shop-item, .opt-row { transition:none; } }
-  .an-card { background:var(--bg-2); border:3px solid var(--ink); border-radius:12px; box-shadow:3px 3px 0 var(--ink); padding:11px 13px; }
-  .an-value { font-size:24px; font-family:'Bangers',cursive; font-weight:400; letter-spacing:0.05em; margin-right:8px; }
+  ::-webkit-scrollbar { width:6px; height:6px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  ::-webkit-scrollbar-thumb { background:var(--line-2); border:none; border-radius:999px; }
+  ::-webkit-scrollbar-thumb:hover { background:var(--text-2); }
+  ::selection { background:var(--accent-soft); color:var(--text-0); }
+  @media (prefers-reduced-motion: reduce) { .btn, .nav-link, .shop-item, .opt-row { transition:none; } }
+  .an-card { background:var(--bg-2); border:1px solid var(--line-2); border-radius:10px; box-shadow:none; padding:11px 13px; }
+  .an-value { font-size:22px; font-family:'IBM Plex Mono',ui-monospace,monospace; font-weight:600; letter-spacing:0; margin-right:8px; }
   .an-card svg { display:block; width:100%; height:64px; margin-top:6px; }
 </style>
 </head>
@@ -2100,7 +3104,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:14px; border-bottom:1px solid var(--line-2); margin-bottom:10px;">
       <div>
         <div style="font-size:10px; color:var(--text-2); text-transform:uppercase; letter-spacing:0.1em; font-weight:700;">Navigation</div>
-        <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:16px; margin-top:2px;">Menu</div>
+        <div style="font-family:'Inter',system-ui,sans-serif; font-weight:700; font-size:16px; margin-top:2px;">Menu</div>
       </div>
       <button onclick="toggleMenu()" class="btn-ghost btn btn-xs" style="width:32px; height:32px; padding:0;">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -2111,7 +3115,8 @@ const htmlTemplate = `<!DOCTYPE html>
     <button onclick="switchView('hdfoto')" data-nav="hdfoto" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>HD Foto<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('hdvideo')" data-nav="hdvideo" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 8 17 12 22 16 22 8"/></svg>HD Video<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('capcutpro')" data-nav="capcutpro" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5l4 14M12 5l4 14"/></svg>CapCut Pro<span id="capcut-nav-badge" class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">PRO</span></button>
-    <button onclick="switchView('nglSpam')" data-nav="nglSpam" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v12H8l-4 4V4z"/><path d="M8 8h8M8 11h5"/></svg>NGL Spam<span class="badge badge-info" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
+    <button onclick="switchView('instagramLikes')" data-nav="instagramLikes" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1"/></svg>Instagram Likes<span class="badge badge-info" style="margin-left:auto;font-size:9px;padding:1px 6px;">NEW</span></button>
+    <button onclick="switchView('aiBanggus')" data-nav="aiBanggus" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4M9 12h.01M15 12h.01M9 16h6"/></svg>AI Banggus<span class="badge badge-info" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
     <div class="nav-section-label">Akun</div>
     <button onclick="switchView('vipshop')" data-nav="vipshop" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7zm3 16h14"/></svg>Beli VIP<span class="badge badge-warn" style="margin-left:auto; font-size:9px; padding:1px 6px;">HOT</span></button>
@@ -2122,6 +3127,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <button onclick="switchView('request')" data-nav="request" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>Request Fitur</button>
     <button onclick="switchView('contact')" data-nav="contact" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>Hubungi Kami</button>
     <button id="nav-admin-btn" onclick="switchView('admin')" data-nav="admin" class="nav-link hide"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Panel Admin</button>
+    <button id="nav-adminai-btn" onclick="switchView('adminAi')" data-nav="adminAi" class="nav-link hide"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V3"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/></svg>Model AI (Admin)</button>
     <button id="nav-analytics-btn" onclick="switchView('analytics')" data-nav="analytics" class="nav-link hide"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg> Analitik Server</button>
     <div style="margin-top:auto; padding-top:14px; border-top:1px solid var(--line-2);">
       <div style="display:flex; align-items:center; gap:10px; padding:9px; background:var(--bg-2); border-radius:10px; border:1px solid var(--line-2); margin-bottom:9px;">
@@ -2199,9 +3205,9 @@ const htmlTemplate = `<!DOCTYPE html>
         </div>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div class="stat"><div><div class="stat-label">Limit Request</div><div id="quota-display" class="stat-value">0/2</div></div>
+        <div class="stat"><div><div class="stat-label">Limit Request</div><div id="quota-display" class="stat-value">0/20 request</div></div>
         </div>
-        <div class="stat"><div><div class="stat-label">Reset</div><div id="reset-timer-display" class="stat-value">24 Jam</div></div>
+        <div class="stat"><div><div class="stat-label">Sisa Request</div><div id="reset-timer-display" class="stat-value">20 request</div></div>
         </div>
       </div>
       <div class="card" style="display:flex; flex-direction:column; gap:14px;">
@@ -2251,7 +3257,7 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
         <div style="padding:8px 4px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.2); border-radius:8px; text-align:center;"><div style="font-size:9px; color:var(--info); font-weight:700; text-transform:uppercase;">Total</div><div id="my-orders-total" class="mono" style="font-size:14px; font-weight:800;">0</div></div>
-        <div style="padding:8px 4px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:8px; text-align:center;"><div style="font-size:9px; color:var(--accent); font-weight:700; text-transform:uppercase;">AM</div><div id="my-orders-am" class="mono" style="font-size:14px; font-weight:800;">0</div></div>
+        <div style="padding:8px 4px; background:var(--accent-soft); border:1px solid rgba(59,125,230,0.2); border-radius:8px; text-align:center;"><div style="font-size:9px; color:var(--accent); font-weight:700; text-transform:uppercase;">AM</div><div id="my-orders-am" class="mono" style="font-size:14px; font-weight:800;">0</div></div>
       </div>
       <div style="display:flex; gap:7px;">
         <input type="text" id="order-search-input" oninput="renderMyOrders()" placeholder="Cari Order ID..." class="inp mono" style="flex:1;">
@@ -2540,7 +3546,7 @@ const htmlTemplate = `<!DOCTYPE html>
       <div>
         <div class="section-head">Warna Web Kamu</div>
         <div class="theme-color-row">
-          <input id="theme-color-input" type="color" value="#8b7cf6" onchange="applyUserTheme(this.value, true)">
+          <input id="theme-color-input" type="color" value="#3b7de6" onchange="applyUserTheme(this.value, true)">
           <div style="flex:1; font-size:10.5px; color:var(--text-2);">Warna ini hanya berlaku di perangkat dan akun kamu.</div>
           <button onclick="resetUserTheme()" class="btn btn-ghost btn-xs">Reset</button>
         </div>
@@ -2564,6 +3570,39 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
     </div>
 
+    <div id="section-adminAi" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
+        <div class="section-head" style="margin:0; color:var(--warn);">Pengaturan Model AI</div>
+        <button onclick="switchView('admin')" class="btn btn-ghost btn-xs">← Panel Admin</button>
+      </div>
+      <div style="padding:11px;background:linear-gradient(135deg,var(--accent-soft),var(--info-soft));border:1px solid rgba(59,125,230,0.3);border-radius:9px;display:flex;flex-direction:column;gap:9px;">
+        <div class="section-head" style="color:var(--accent);margin:0;">Kecerdasan AI</div>
+        <label style="display:flex;gap:7px;align-items:flex-start;font-size:12px;"><input type="checkbox" id="aiadm-fast" onchange="aiAdminFastToggle()" style="margin-top:2px;"><span><b>Mode respon cepat</b><br><span style="font-size:10.5px;color:var(--text-2);">AI yang cerdas hanya merespon cepat: waktu berpikir dibatasi, pencarian Google dimatikan, dan jawaban dibatasi panjangnya. Berlaku untuk model Gemini.</span></span></label>
+        <div><label class="field-label">Model bawaan (user biasa)</label><select id="aiadm-default" class="inp"></select></div>
+        <div><label class="field-label">Tingkat berpikir</label><select id="aiadm-thinking" class="inp"><option value="auto">Bawaan model</option><option value="low">Rendah (cepat)</option><option value="medium">Sedang</option><option value="high">Tinggi (lebih teliti, lebih lambat)</option></select></div>
+        <label style="display:flex;gap:7px;align-items:center;font-size:12px;"><input type="checkbox" id="aiadm-search"> Pencarian Google (info terbaru, bisa menambah biaya)</label>
+        <div id="aiadm-intel-state" style="font-size:10.5px;color:var(--text-2);"></div>
+        <button type="button" id="aiadm-apply" class="btn" onclick="aiAdminApplyIntelligence()">Terapkan kecerdasan AI</button>
+      </div>
+      <div style="padding:11px;border:1px solid var(--line);border-radius:9px;display:flex;flex-direction:column;gap:9px;">
+        <style>
+          .aiadm-row{display:flex;flex-direction:column;gap:6px;padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);}
+          .aiadm-id{font:600 11.5px 'IBM Plex Mono',monospace;overflow-wrap:anywhere;}
+          .aiadm-opts{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12px;}
+          .aiadm-opts label{display:flex;align-items:center;gap:5px;}
+          .aiadm-opts button{margin-left:auto;width:auto;}
+        </style>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><div class="section-head" style="color:var(--accent);margin:0;">Model AI</div><button type="button" class="btn btn-ghost btn-xs" style="width:auto;" onclick="loadAdminAiModels(true)">Muat ulang</button></div>
+        <div id="aiadm-source" style="font-size:10.5px;color:var(--text-2);"></div>
+        <label style="display:flex;gap:7px;align-items:center;font-size:12px;"><input type="checkbox" id="aiadm-free"> Hanya model gratis (tekan Simpan setelah mengubah)</label>
+        <button type="button" id="aiadm-check" class="btn btn-info btn-sm" onclick="aiAdminCheckAll()">Cek semua model</button>
+        <div id="aiadm-count" style="font-size:10.5px;color:var(--text-2);"></div>
+        <div id="aiadm-list" style="display:flex;flex-direction:column;gap:7px;max-height:60vh;overflow-y:auto;">Memuat...</div>
+        <div style="display:flex;gap:6px;"><input id="aiadm-new" class="inp mono" placeholder="tambah ID model manual"><button type="button" class="btn btn-ghost btn-sm" style="width:auto;" onclick="aiAdminAdd()">Tambah</button></div>
+        <button type="button" id="aiadm-save" class="btn" onclick="aiAdminSave()">Simpan pengaturan model</button>
+      </div>
+    </div>
+
     <div id="section-analytics" class="hide card" style="display:flex; flex-direction:column; gap:14px;">
       <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:10px; border-bottom:1px solid var(--line);">
         <div class="section-head" style="margin:0; color:var(--info);">Analitik Server</div>
@@ -2583,12 +3622,12 @@ const htmlTemplate = `<!DOCTYPE html>
     </div>
 
     <div id="section-capcutpro" class="hide" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card" style="padding:14px; border-color:rgba(139,124,246,0.35);">
+      <div class="card" style="padding:14px; border-color:rgba(59,125,230,0.35);">
         <div style="display:flex; align-items:center; gap:10px;">
           <div><div class="section-head" style="margin:0;">CapCut Pro</div><div id="capcut-access-text" style="font-size:10.5px;color:var(--text-2);">Memuat akses...</div></div>
         </div>
         <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);">
-          <div style="font-size:11px;color:var(--text-1);">Fitur ini menggunakan <b>limit request akun yang sama</b>. Satu proses sukses = 1 unit quota (10 request sesuai sistem quota saat ini).</div>
+          <div style="font-size:11px;color:var(--text-1);">Fitur ini menggunakan <b>limit request akun yang sama</b>. Satu proses sukses memakai 10 request dari limit request akun.</div>
         </div>
         <div style="margin-top:10px;"><label class="field-label">Referral <span style="color:var(--text-2);font-weight:400;text-transform:none;">(opsional)</span></label><input type="text" id="capcut-referral" placeholder="referral" value="referral" class="inp"></div>
         <button id="btn-capcut-pro" onclick="handleCapcutPro()" class="btn" style="width:100%;margin-top:10px;background:linear-gradient(135deg,#7c3aed,#4f46e5);color:white;">Aktifkan CapCut Pro</button>
@@ -2597,20 +3636,117 @@ const htmlTemplate = `<!DOCTYPE html>
       </div>
     </div>
 
-    <div id="section-nglSpam" class="hide" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card" style="padding:14px; border-color:rgba(96,165,250,0.35);">
-        <div style="display:flex; align-items:center; gap:10px;">
-          <div><div class="section-head" style="margin:0;">NGL Spam</div><div id="ngl-access-text" style="font-size:10.5px;color:var(--text-2);">Memuat akses...</div></div>
+    <div id="section-aiBanggus" class="hide">
+      <style>
+        body.ai-full{overflow:hidden;}
+        #section-aiBanggus{position:fixed;left:0;right:0;top:var(--ai-top,0px);height:100vh;height:var(--ai-vh,100dvh);z-index:30;background:var(--bg-0);display:flex;justify-content:center;}
+        .ai-app{display:flex;flex-direction:column;width:100%;max-width:820px;height:100%;min-width:0;}
+        .ai-head{display:flex;align-items:center;gap:8px;padding:max(8px,env(safe-area-inset-top)) 10px 8px;border-bottom:1px solid var(--line);background:var(--bg-1);}
+        .ai-head-main{flex:1;min-width:0;}
+        .ai-model-btn{display:flex;align-items:center;gap:5px;max-width:100%;background:none;border:0;padding:0;color:var(--text-0);font:600 14px 'Inter',system-ui,sans-serif;cursor:pointer;}
+        .ai-model-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        #ai-status-text{font-size:10.5px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        .ai-messages{flex:1;min-height:0;display:flex;flex-direction:column;gap:12px;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:14px 12px;}
+        .ai-row{display:flex;min-width:0;flex:none;}
+        .ai-row-user{justify-content:flex-end;}
+        .ai-row-bot{justify-content:flex-start;}
+        .ai-bubble{min-width:0;font-size:14px;line-height:1.6;overflow-wrap:anywhere;}
+        .ai-bubble-user{max-width:85%;padding:9px 13px;border-radius:16px;border-bottom-right-radius:5px;background:var(--accent);color:#fff;}
+        .ai-bubble-bot{width:100%;color:var(--text-0);}
+        .ai-bubble ul,.ai-bubble ol{margin:4px 0;padding-left:22px;}
+        .ai-bubble ul{list-style:disc;} .ai-bubble ol{list-style:decimal;}
+        .ai-bubble a{color:var(--info);text-decoration:underline;}
+        .ai-bubble code{font-family:'IBM Plex Mono',monospace;font-size:.88em;background:var(--bg-2);padding:1px 5px;border-radius:5px;}
+        .ai-h{font-weight:700;font-size:1.07em;margin:8px 0 2px;}
+        .ai-gap{height:8px;}
+        .ai-table{overflow-x:auto;margin:6px 0;}
+        .ai-table table{border-collapse:collapse;font-size:12.5px;}
+        .ai-table th,.ai-table td{border:1px solid var(--line-2);padding:5px 9px;text-align:left;overflow-wrap:normal;}
+        .ai-codebox{margin:8px 0;border:1px solid var(--line-2);border-radius:10px;overflow:hidden;background:var(--bg-1);}
+        .ai-codehead{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:11px;color:var(--text-2);border-bottom:1px solid var(--line);}
+        .ai-codehead button,.ai-copy{background:none;border:0;color:var(--text-1);font-size:11px;cursor:pointer;padding:4px 0;}
+        .ai-code{margin:0;padding:10px;overflow-x:auto;font-size:12px;line-height:1.5;white-space:pre;overflow-wrap:normal;font-family:'IBM Plex Mono',monospace;color:var(--text-0);}
+        .ai-meta{display:flex;gap:12px;align-items:center;margin-top:4px;font-size:10.5px;color:var(--text-2);}
+        .ai-img{max-width:100%;max-height:180px;border-radius:8px;display:block;margin-bottom:6px;}
+        .ai-chip{display:inline-block;font-size:10.5px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.14);margin:0 4px 6px 0;}
+        .ai-file{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;padding:8px 10px;border:1px solid var(--line-2);border-radius:8px;background:var(--bg-1);color:var(--text-0);}
+        .ai-file-info{display:flex;flex-direction:column;min-width:0;font-size:12px;}
+        .ai-file-info b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        .ai-file-info span{font-size:10px;color:var(--text-2);}
+        .ai-empty{margin:auto;text-align:center;font-size:13px;color:var(--text-2);line-height:1.6;max-width:340px;}
+        .ai-empty h2{font-size:19px;font-weight:600;color:var(--text-0);margin:0 0 4px;}
+        .ai-suggest{display:flex;flex-direction:column;gap:7px;margin-top:14px;}
+        .ai-suggest button{padding:10px 12px;border:1px solid var(--line-2);border-radius:10px;background:var(--bg-1);color:var(--text-1);font:13px inherit;text-align:left;cursor:pointer;}
+        .ai-foot{padding:8px 10px max(10px,env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--bg-1);}
+        .ai-inputrow{display:flex;gap:8px;align-items:flex-end;}
+        .ai-inputrow textarea{resize:none;min-height:42px;max-height:120px;flex:1;min-width:0;font-size:16px !important;line-height:1.35;}
+        .ai-iconbtn{width:42px;height:42px;padding:0;flex:none;display:flex;align-items:center;justify-content:center;}
+        .ai-sendbtn{width:auto;height:42px;flex:none;padding:0 15px;}
+        .ai-attach{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;padding:7px 10px;border:1px dashed var(--line-2);border-radius:8px;font-size:11px;color:var(--text-1);}
+        .ai-attach img{height:34px;width:34px;object-fit:cover;border-radius:6px;margin-right:8px;}
+        .ai-limit-box{margin-bottom:8px;padding:10px;border:1px solid rgba(248,113,113,.35);border-radius:8px;background:var(--err-soft);font-size:12px;display:flex;flex-direction:column;gap:8px;color:var(--text-0);}
+        .ai-typing{font-size:12.5px;color:var(--text-2);}
+        .ai-sheet{position:absolute;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;z-index:5;}
+        .ai-sheet-box{width:100%;max-width:820px;max-height:80%;display:flex;flex-direction:column;gap:10px;padding:14px 12px max(14px,env(safe-area-inset-bottom));background:var(--bg-1);border:1px solid var(--line-2);border-radius:16px 16px 0 0;}
+        .ai-sheet-box .inp{font-size:16px;}
+        #ai-model-list{overflow-y:auto;min-height:0;display:flex;flex-direction:column;gap:6px;overscroll-behavior:contain;}
+        .ai-model-item{display:flex;flex:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line-2);border-radius:10px;background:var(--bg-0);color:var(--text-0);text-align:left;cursor:pointer;}
+        .ai-model-item span{display:flex;flex-direction:column;min-width:0;}
+        .ai-model-item b{font-size:13px;font-weight:600;}
+        .ai-model-item small{font-size:10.5px;color:var(--text-2);overflow-wrap:anywhere;}
+        .ai-model-item em{font-style:normal;font-size:10.5px;font-weight:700;color:var(--warn);white-space:nowrap;}
+        .ai-model-item.on{border-color:var(--accent);background:var(--accent-soft);}
+        .ai-model-item.locked{opacity:.6;}
+        .ai-note{font-size:11px;color:var(--text-2);}
+      </style>
+      <div class="ai-app">
+        <div class="ai-head">
+          <button type="button" class="btn btn-ghost ai-iconbtn" aria-label="Menu" onclick="toggleMenu()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+          <div class="ai-head-main">
+            <button type="button" class="ai-model-btn" onclick="aiToggleSheet(true)"><span id="ai-model-name">Pilih model</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div id="ai-status-text">Memuat limit...</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" style="width:auto;flex:none;" onclick="aiClearChat()">Hapus chat</button>
         </div>
-        <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);font-size:11px;color:var(--text-1);">Gunakan username NGL tanpa <b>@</b>. Satu proses sukses menggunakan <b>1 unit quota</b> sesuai limit request akun.</div>
-        <div style="display:flex; flex-direction:column; gap:8px; margin-top:12px;">
-          <div><label class="field-label">Username *</label><input type="text" id="ngl-username" placeholder="username" class="inp" autocomplete="off"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">username tanpa @</div></div>
-          <div><label class="field-label">Message *</label><textarea id="ngl-message" placeholder="message" class="inp" style="height:90px;resize:none;"></textarea></div>
-          <div><label class="field-label">Count <span style="color:var(--text-2);font-weight:400;text-transform:none;">(opsional)</span></label><input type="number" id="ngl-count" placeholder="10" value="10" min="1" max="100" class="inp"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">jumlah · bawaan: 10</div></div>
-          <button id="btn-ngl-spam" onclick="handleNglSpam()" class="btn btn-info">Kirim NGL Spam</button>
+        <div id="ai-messages" class="ai-messages"></div>
+        <div class="ai-foot">
+          <div id="ai-limit-box" class="hide ai-limit-box">
+            <div id="ai-limit-text">Limit AI habis.</div>
+            <button id="ai-reset-btn" class="btn btn-xs" style="width:100%;padding:9px;" onclick="aiResetLimit()">Reset limit AI (20 request)</button>
+          </div>
+          <div id="ai-attach-preview" class="hide ai-attach"></div>
+          <div class="ai-inputrow">
+            <input type="file" id="ai-file-input" class="hide" accept="image/*,.txt,.md,.json,.csv,.tsv,.js,.mjs,.ts,.tsx,.jsx,.html,.htm,.css,.scss,.py,.java,.kt,.php,.rb,.go,.rs,.c,.cpp,.h,.cs,.sh,.sql,.xml,.yml,.yaml,.ini,.log,.conf,.toml,.vue" onchange="aiHandleFile(event)">
+            <button class="btn btn-ghost ai-iconbtn" title="Kirim foto atau file" onclick="document.getElementById('ai-file-input').click()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+            <textarea id="ai-input" class="inp" rows="1" placeholder="Tanya AI Banggus..." oninput="aiAutoGrow(this)" onkeydown="aiInputKey(event)"></textarea>
+            <button id="ai-send-btn" class="btn ai-sendbtn" onclick="aiSend()">Kirim</button>
+          </div>
         </div>
-        <div id="ngl-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Memproses...</div>
-        <div id="ngl-result" class="hide" style="margin-top:10px;"></div>
+      </div>
+      <div id="ai-sheet" class="hide ai-sheet" onclick="if(event.target===this)aiToggleSheet(false)">
+        <div class="ai-sheet-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;"><b style="font-size:14px;">Pilih model AI</b><button type="button" class="btn btn-ghost btn-xs" style="width:auto;" onclick="aiToggleSheet(false)">Tutup</button></div>
+          <input id="ai-model-search" class="inp" placeholder="Cari model..." oninput="aiRenderSheet()">
+          <div id="ai-model-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="section-instagramLikes" class="hide" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card" style="padding:14px;border-color:rgba(236,72,153,.35);">
+        <div class="section-head" style="margin:0;">Instagram Likes</div>
+        <div id="ig-access-text" style="font-size:10.5px;color:var(--text-2);margin-top:3px;">Memuat akses...</div>
+        <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);font-size:11px;color:var(--text-1);">
+          Masukkan URL postingan Instagram publik. Satu proses sukses memakai <b>10 request</b> dari limit request akun.
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+          <div><label class="field-label">URL Postingan Instagram *</label><input type="url" id="ig-post-url" class="inp" placeholder="https://www.instagram.com/p/..." autocomplete="url"></div>
+          <div><label class="field-label">Jumlah Likes</label><input type="number" id="ig-quantity" class="inp" value="20" min="1" max="1000"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Jumlah sesuai batas layanan Leofame.</div></div>
+          <div><label class="field-label">Speed</label><select id="ig-speed" class="inp"><option value="-1">Default</option><option value="0">Normal</option><option value="1">Cepat</option></select></div>
+          <button id="btn-instagram-likes" onclick="handleInstagramLikes()" class="btn" style="background:linear-gradient(135deg,#ec4899,#9333ea);color:white;">Kirim Instagram Likes</button>
+        </div>
+        <div id="ig-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Memproses Instagram Likes...</div>
+        <div id="ig-result" class="hide" style="margin-top:10px;"></div>
       </div>
     </div>
 
@@ -2622,9 +3758,14 @@ const htmlTemplate = `<!DOCTYPE html>
       <div style="padding:11px; background:linear-gradient(135deg,var(--warn-soft),var(--accent-soft)); border:1px solid rgba(251,191,36,0.3); border-radius:9px;">
         <div style="font-size:11.5px; font-weight:800; color:var(--warn);">Master Control Panel</div>
       </div>
-      <div style="padding:11px;background:linear-gradient(135deg,var(--accent-soft),var(--info-soft));border:1px solid rgba(139,124,246,0.3);border-radius:9px;">
+      <div style="padding:11px;background:linear-gradient(135deg,var(--accent-soft),var(--info-soft));border:1px solid rgba(59,125,230,0.3);border-radius:9px;">
         <div class="section-head" style="color:var(--accent);margin-top:0;">Kontrol Akses Fitur</div>
         <div id="admin-feature-access-list" style="display:flex;flex-direction:column;gap:7px;">Memuat...</div>
+      </div>
+      <div style="padding:11px;border:1px solid var(--line);border-radius:9px;display:flex;flex-direction:column;gap:8px;">
+        <div class="section-head" style="color:var(--accent);margin:0;">Model AI</div>
+        <div style="font-size:11px;color:var(--text-2);">Pengaturan model, kecerdasan, dan instruksi AI sekarang ada di halaman sendiri.</div>
+        <button type="button" class="btn btn-info btn-sm" onclick="switchView('adminAi')">Buka pengaturan model AI</button>
       </div>
       <div>
         <div class="section-head" style="color:var(--warn);">Status Server</div>
@@ -2666,7 +3807,7 @@ const htmlTemplate = `<!DOCTYPE html>
           <p style="font-size:11px; color:var(--text-2); text-align:center; padding:6px; font-style:italic;">Memuat...</p>
         </div>
       </div>
-      <div style="padding:11px; background:linear-gradient(135deg,var(--accent-soft),var(--info-soft)); border:1px solid rgba(139,124,246,0.3); border-radius:9px;">
+      <div style="padding:11px; background:linear-gradient(135deg,var(--accent-soft),var(--info-soft)); border:1px solid rgba(59,125,230,0.3); border-radius:9px;">
         <div class="section-head" style="color:var(--accent); margin-top:0;">Buat Akun VIP</div>
         <div style="display:flex; flex-direction:column; gap:7px;">
           <input type="text" id="vip-create-username" placeholder="Username VIP" class="inp">
@@ -2742,9 +3883,9 @@ const htmlTemplate = `<!DOCTYPE html>
           <button onclick="setUserFilter('empty')" data-filter="empty" class="user-filter-btn btn btn-ghost btn-xs">Limit Habis</button>
         </div>
         <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:5px; margin-bottom:7px; text-align:center;">
-          <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">Total</div><div id="stat-total" class="mono" style="font-size:11px; font-weight:800;">-</div></div>
+          <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(59,125,230,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">Total</div><div id="stat-total" class="mono" style="font-size:11px; font-weight:800;">-</div></div>
           <div style="padding:5px; background:var(--warn-soft); border:1px solid rgba(251,191,36,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--warn); font-weight:700; text-transform:uppercase;">Admin</div><div id="stat-admins" class="mono" style="font-size:11px; font-weight:800; color:var(--warn);">-</div></div>
-          <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">VIP</div><div id="stat-vips" class="mono" style="font-size:11px; font-weight:800; color:var(--accent);">-</div></div>
+          <div style="padding:5px; background:var(--accent-soft); border:1px solid rgba(59,125,230,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--accent); font-weight:700; text-transform:uppercase;">VIP</div><div id="stat-vips" class="mono" style="font-size:11px; font-weight:800; color:var(--accent);">-</div></div>
           <div style="padding:5px; background:var(--info-soft); border:1px solid rgba(96,165,250,0.2); border-radius:6px;"><div style="font-size:8px; color:var(--info); font-weight:700; text-transform:uppercase;">Habis</div><div id="stat-reset" class="mono" style="font-size:11px; font-weight:800; color:var(--info);">-</div></div>
         </div>
         <div id="all-users-list" style="display:flex; flex-direction:column; gap:6px; max-height:250px; overflow-y:auto; font-size:11px;">
@@ -3207,15 +4348,17 @@ function switchView(viewName) {
   currentView = viewName;
   featureUrlSync(viewName);
   document.body.classList.toggle('chat-wide', viewName === 'chat');
+  document.body.classList.toggle('ai-full', viewName === 'aiBanggus');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
-  toggleMenu();
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-capcutpro','section-nglSpam'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
+  { const dr = document.getElementById('nav-drawer'); if (dr && dr.classList.contains('open')) toggleMenu(); }
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-adminAi','section-capcutpro','section-instagramLikes','section-aiBanggus'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
   else if (viewName === 'hdvideo') { document.getElementById('section-hdvideo').classList.remove('hide'); updateHvQuotaDisplay(); loadHvAccess(); }
   else if (viewName === 'capcutpro') { document.getElementById('section-capcutpro').classList.remove('hide'); loadCapcutAccess(); }
-  else if (viewName === 'nglSpam') { document.getElementById('section-nglSpam').classList.remove('hide'); loadNglAccess(); }
+  else if (viewName === 'instagramLikes') { document.getElementById('section-instagramLikes').classList.remove('hide'); loadInstagramLikesAccess(); }
+  else if (viewName === 'aiBanggus') { document.getElementById('section-aiBanggus').classList.remove('hide'); aiOpenView(); }
   else if (viewName === 'vipshop') {
     document.getElementById('section-vipshop').classList.remove('hide');
     loadVipShopItems(); loadUserTransactions();
@@ -3229,6 +4372,11 @@ function switchView(viewName) {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
     document.getElementById('section-admin').classList.remove('hide');
     loadAdminRedeems(); loadAdminAnnouncements(); loadAdminVipList(); loadAllUsers(); loadVipAccounts(); loadAdminFeatureRequests(); loadAdminVipShop(); loadAdminTransactions(); loadAdminOrders(); loadAdminFeatureAccess();
+  }
+  else if (viewName === 'adminAi') {
+    if (!isAdminUser) return showToast('Akses ditolak!', 'error');
+    document.getElementById('section-adminAi').classList.remove('hide');
+    loadAdminAiModels();
   }
   else if (viewName === 'analytics') {
     if (!isAdminUser) return showToast('Akses ditolak!', 'error');
@@ -3274,53 +4422,370 @@ async function handleCapcutPro() {
   finally { loading.classList.add('hide'); btn.disabled = false; loadCapcutAccess(); }
 }
 
-async function loadNglAccess() {
-  const textEl = document.getElementById('ngl-access-text');
-  const btn = document.getElementById('btn-ngl-spam');
-  if (!textEl || !btn) return;
+async function loadInstagramLikesAccess() {
+  const textEl = document.getElementById('ig-access-text');
+  const btn = document.getElementById('btn-instagram-likes');
+  if (!textEl || !btn || !loggedInUsername) return;
   try {
-    const res = await fetch('/api/feature-access?feature=nglSpam&username=' + encodeURIComponent(loggedInUsername || ''));
+    const res = await fetch('/api/feature-access?feature=instagramLikes&username=' + encodeURIComponent(loggedInUsername));
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
     textEl.innerText = data.vipOnly ? 'Khusus VIP' : 'Tersedia untuk user';
     if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
-    else if (data.vipOnly && !data.isVip && !isAdminUser) { btn.disabled = true; btn.innerText = 'Khusus VIP'; }
-    else { btn.disabled = false; btn.innerText = 'Kirim NGL Spam'; }
-  } catch (e) { textEl.innerText = 'Gagal memuat akses'; }
+    if (data.vipOnly && !data.isVip && !isAdminUser) {
+      btn.disabled = true; btn.innerText = 'Khusus VIP';
+    } else {
+      btn.disabled = false; btn.innerText = 'Kirim Instagram Likes';
+    }
+  } catch (e) { textEl.innerText = 'Gagal memuat akses fitur'; }
 }
 
-async function handleNglSpam() {
+async function handleInstagramLikes() {
   if (!loggedInUsername) return showToast('Harus login!', 'error');
-  const username = String(document.getElementById('ngl-username').value || '').trim().replace(/^@+/, '');
-  const message = String(document.getElementById('ngl-message').value || '').trim();
-  const countRaw = String(document.getElementById('ngl-count').value || '').trim();
-  const count = countRaw ? Math.max(1, Math.min(100, Number(countRaw))) : 10;
-  if (!username) return showToast('Username wajib!', 'error');
-  if (!message) return showToast('Message wajib!', 'error');
-  if (!Number.isFinite(count)) return showToast('Count tidak valid!', 'error');
-  const btn = document.getElementById('btn-ngl-spam');
-  const loading = document.getElementById('ngl-loading');
-  const result = document.getElementById('ngl-result');
+  const postUrl = String(document.getElementById('ig-post-url').value || '').trim();
+  const quantity = Number(document.getElementById('ig-quantity').value || 20);
+  const speed = Number(document.getElementById('ig-speed').value || -1);
+  if (!/^https?:\\/\\/(www\\.)?instagram\\.com\\/(p|reel|reels|tv)\\/[A-Za-z0-9_-]+\\/?/i.test(postUrl))
+    return showToast('Masukkan URL postingan Instagram yang valid dan publik.', 'error');
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000)
+    return showToast('Jumlah likes harus antara 1 sampai 1000.', 'error');
+  if (![-1, 0, 1].includes(speed)) return showToast('Speed tidak valid.', 'error');
+  const btn = document.getElementById('btn-instagram-likes');
+  const loading = document.getElementById('ig-loading');
+  const result = document.getElementById('ig-result');
   btn.disabled = true; loading.classList.remove('hide'); result.classList.add('hide');
   try {
-    const token = localStorage.getItem('authToken') || '';
-    const url = '/api/ngl-spam?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(token) + '&targetUsername=' + encodeURIComponent(username) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count);
-    const res = await fetch(url);
+    const res = await fetch('/api/instagram-likes', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') || '', postUrl, quantity, speed })
+    });
     const data = await res.json();
-    if (!data.success) throw new Error(data.message || 'NGL Spam gagal diproses');
-    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">' + escapeHtml(data.message || 'Berhasil diproses.') + '</div>';
+    if (!data.success) throw new Error(data.message || 'Instagram Likes gagal diproses');
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">' + escapeHtml(data.message || 'Instagram Likes berhasil diproses.') + '</div>';
     result.classList.remove('hide');
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
-    showToast('NGL Spam berhasil diproses!', 'success');
-  } catch (e) { showToast(e.message || 'Gagal', 'error'); }
-  finally { loading.classList.add('hide'); btn.disabled = false; loadNglAccess(); }
+    showToast('Instagram Likes berhasil diproses!', 'success');
+  } catch (e) { showToast(e.message || 'Instagram Likes gagal', 'error'); }
+  finally { loading.classList.add('hide'); btn.disabled = false; loadInstagramLikesAccess(); }
 }
+
+// ====== AI BANGGUS ======
+var AI_FENCE = String.fromCharCode(96, 96, 96);
+var AI_NL = String.fromCharCode(10);
+var AI_TEXT_EXT = ['txt','md','json','csv','tsv','js','mjs','ts','tsx','jsx','html','htm','css','scss','py','java','kt','php','rb','go','rs','c','cpp','h','cs','sh','sql','xml','yml','yaml','ini','log','conf','toml','vue'];
+var aiHistory = [];
+var aiLoadedFor = '';
+var aiPending = null;
+var aiBusy = false;
+var aiStatus = null;
+var aiStatusAt = 0;
+var aiTimer = null;
+
+function aiStorageKey() { return 'aiBanggusChat_' + (loggedInUsername || ''); }
+
+function aiLoadHistory() {
+  try {
+    var raw = localStorage.getItem(aiStorageKey());
+    var arr = raw ? JSON.parse(raw) : [];
+    aiHistory = Array.isArray(arr) ? arr : [];
+  } catch (e) { aiHistory = []; }
+  aiLoadedFor = loggedInUsername;
+}
+
+function aiSaveHistory() {
+  var keep = aiHistory.slice(-30).map(function(m) {
+    return { role: m.role, content: m.content, modelLabel: m.modelLabel, files: m.files, attachName: m.attachName, attachText: m.attachText, hadImage: !!(m.hadImage || m.imageUrl) };
+  });
+  try { localStorage.setItem(aiStorageKey(), JSON.stringify(keep)); }
+  catch (e) {
+    try {
+      localStorage.setItem(aiStorageKey(), JSON.stringify(keep.map(function(m) {
+        return { role: m.role, content: m.content, modelLabel: m.modelLabel, attachName: m.attachName, hadImage: m.hadImage };
+      })));
+    } catch (e2) {}
+  }
+}
+
+function aiFmtSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function aiFmtDuration(ms) {
+  var s = Math.max(0, Math.ceil(ms / 1000));
+  var h = Math.floor(s / 3600);
+  var m = Math.floor((s % 3600) / 60);
+  var sec = s % 60;
+  if (h > 0) return h + 'j ' + m + 'm';
+  if (m > 0) return m + 'm ' + sec + 'd';
+  return sec + 'd';
+}
+
+function aiRender() {
+  var box = document.getElementById('ai-messages');
+  if (!box) return;
+  if (!aiHistory.length && !aiBusy) {
+    box.innerHTML = '<div class="ai-empty"><h2>Halo, saya AI Banggus</h2>Tanya apa saja, kirim foto atau file teks (maks 2MB), atau minta saya membuatkan file.<div class="ai-suggest"><button type="button" onclick="aiSuggest(this)">Buatkan caption jualan yang menarik</button><button type="button" onclick="aiSuggest(this)">Bantu cari bug di kode saya</button><button type="button" onclick="aiSuggest(this)">Jelaskan materi sulit dengan bahasa mudah</button></div></div>';
+    return;
+  }
+  var html = '';
+  aiHistory.forEach(function(m, idx) {
+    var isUser = m.role === 'user';
+    html += '<div class="ai-row ' + (isUser ? 'ai-row-user' : 'ai-row-bot') + '"><div class="ai-bubble ' + (isUser ? 'ai-bubble-user' : 'ai-bubble-bot') + '">';
+    if (m.imageUrl) html += '<img class="ai-img" src="' + m.imageUrl + '" alt="foto">';
+    else if (m.hadImage) html += '<span class="ai-chip">Foto terkirim</span>';
+    if (m.attachName) html += '<span class="ai-chip">File: ' + escapeHtml(m.attachName) + '</span>';
+    html += '<div>' + aiFormatText(m.content) + '</div>';
+    if (m.files && m.files.length) {
+      m.files.forEach(function(f, fi) {
+        html += '<div class="ai-file"><div class="ai-file-info"><b>' + escapeHtml(f.name) + '</b><span>' + aiFmtSize(f.size) + '</span></div><button class="btn btn-xs" onclick="aiDownloadFile(' + idx + ',' + fi + ')">Download</button></div>';
+      });
+    }
+    if (!isUser) html += '<div class="ai-meta"><button type="button" class="ai-copy" onclick="aiCopyMessage(' + idx + ')">Salin</button><span>' + escapeHtml(m.modelLabel || '') + '</span></div>';
+    html += '</div></div>';
+  });
+  if (aiBusy) html += '<div class="ai-row ai-row-bot"><div class="ai-bubble ai-bubble-bot ai-typing">AI Banggus sedang mengetik...</div></div>';
+  box.innerHTML = html;
+  box.scrollTop = box.scrollHeight;
+}
+
+function aiDownloadFile(mi, fi) {
+  var m = aiHistory[mi];
+  var f = m && m.files ? m.files[fi] : null;
+  if (!f || typeof f.content !== 'string') return showToast('File tidak tersedia lagi. Minta AI membuatnya ulang.', 'error');
+  try {
+    var blob = new Blob([f.content], { type: (f.mime || 'text/plain') + ';charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = f.name || 'file.txt';
+    document.body.appendChild(a); a.click();
+    setTimeout(function() { try { document.body.removeChild(a); URL.revokeObjectURL(url); } catch (e) {} }, 800);
+    showToast('Mengunduh ' + f.name, 'success');
+  } catch (e) { showToast('Gagal mengunduh file', 'error'); }
+}
+
+function aiAutoGrow(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px';
+}
+
+function aiInputKey(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey && window.innerWidth > 700) { ev.preventDefault(); aiSend(); }
+}
+
+function aiRenderPending() {
+  var box = document.getElementById('ai-attach-preview');
+  if (!box) return;
+  if (!aiPending) { box.classList.add('hide'); box.innerHTML = ''; return; }
+  var thumb = aiPending.type === 'image' ? '<img src="' + aiPending.dataUrl + '" alt="foto">' : '';
+  var label = aiPending.type === 'image' ? 'Foto siap dikirim' : ('File: ' + escapeHtml(aiPending.name) + (aiPending.truncated ? ' (dipotong)' : ''));
+  box.innerHTML = '<div style="display:flex;align-items:center;min-width:0;">' + thumb + '<span>' + label + '</span></div><button class="btn btn-ghost btn-xs" onclick="aiRemovePending()">Hapus</button>';
+  box.classList.remove('hide');
+}
+
+function aiRemovePending() { aiPending = null; aiRenderPending(); }
+
+function aiProcessImage(file) {
+  if (file.size > 15 * 1024 * 1024) return showToast('Ukuran foto maksimal 15MB.', 'error');
+  var fr = new FileReader();
+  fr.onload = function() {
+    var img = new Image();
+    img.onload = function() {
+      var scale = Math.min(1, 1280 / Math.max(img.width, img.height));
+      var cw = Math.max(1, Math.round(img.width * scale));
+      var ch = Math.max(1, Math.round(img.height * scale));
+      var canvas = document.createElement('canvas');
+      canvas.width = cw; canvas.height = ch;
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(img, 0, 0, cw, ch);
+      var q = 0.85;
+      var data = canvas.toDataURL('image/jpeg', q);
+      while (data.length > 3000000 && q > 0.4) { q -= 0.15; data = canvas.toDataURL('image/jpeg', q); }
+      if (data.length > 3500000) return showToast('Foto terlalu besar, pilih foto lain.', 'error');
+      aiPending = { type: 'image', name: file.name || 'foto.jpg', dataUrl: data };
+      aiRenderPending();
+    };
+    img.onerror = function() { showToast('Foto tidak bisa dibaca. Coba format JPG/PNG.', 'error'); };
+    img.src = fr.result;
+  };
+  fr.onerror = function() { showToast('Gagal membaca foto.', 'error'); };
+  fr.readAsDataURL(file);
+}
+
+function aiHandleFile(ev) {
+  var input = ev.target;
+  var file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  if (file.type && file.type.indexOf('image/') === 0) return aiProcessImage(file);
+  var name = file.name || 'file.txt';
+  var ext = name.indexOf('.') !== -1 ? name.split('.').pop().toLowerCase() : '';
+  var type = file.type || '';
+  var looksText = type.indexOf('text/') === 0 || type === 'application/json' || type === 'application/xml' || type === 'application/javascript' || AI_TEXT_EXT.indexOf(ext) !== -1;
+  if (!looksText) return showToast('Format belum didukung. Kirim foto atau file teks/kode (txt, json, csv, js, html, dll).', 'error', 4500);
+  if (file.size > 2 * 1024 * 1024) return showToast('Ukuran file maksimal 2MB.', 'error');
+  var fr = new FileReader();
+  fr.onload = function() {
+    var text = String(fr.result || '');
+    aiPending = { type: 'text', name: name, text: text.slice(0, 60000), truncated: text.length > 60000 };
+    aiRenderPending();
+  };
+  fr.onerror = function() { showToast('Gagal membaca file.', 'error'); };
+  fr.readAsText(file);
+}
+
+function aiBuildHistoryForSend() {
+  return aiHistory.slice(-30).map(function(m) {
+    var c = m.content || '';
+    if (m.role === 'user' && m.attachName && m.attachText) c = 'File "' + m.attachName + '":' + AI_NL + m.attachText + AI_NL + AI_NL + c;
+    return { role: m.role, content: c };
+  });
+}
+
+function aiSetBusy(on) {
+  var btn = document.getElementById('ai-send-btn');
+  if (btn) { btn.disabled = !!on; btn.innerText = on ? '...' : 'Kirim'; }
+}
+
+async function aiSend() {
+  if (aiBusy) return;
+  if (!loggedInUsername) return showToast('Harus login!', 'error');
+  if (!guardServerOnline('AI Banggus')) return;
+  var inp = document.getElementById('ai-input');
+  var message = String(inp.value || '').trim();
+  var pending = aiPending;
+  if (!message && !pending) return;
+  var historyToSend = aiBuildHistoryForSend();
+  var userMsg = { role: 'user', content: message || (pending && pending.type === 'image' ? 'Tolong lihat foto ini.' : 'Tolong baca file ini.') };
+  if (pending && pending.type === 'image') { userMsg.imageUrl = pending.dataUrl; userMsg.hadImage = true; }
+  if (pending && pending.type === 'text') { userMsg.attachName = pending.name; userMsg.attachText = pending.text.slice(0, 20000); }
+  aiHistory.push(userMsg);
+  inp.value = ''; aiAutoGrow(inp);
+  aiPending = null; aiRenderPending();
+  aiBusy = true; aiSetBusy(true); aiRender();
+  var failed = true;
+  try {
+    var res = await fetch('/api/ai/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: loggedInUsername, token: localStorage.getItem('authToken') || '',
+        message: message, history: historyToSend, model: aiSelectedModel(),
+        image: pending && pending.type === 'image' ? pending.dataUrl : '',
+        attachment: pending && pending.type === 'text' ? { name: pending.name, text: pending.text } : null
+      })
+    });
+    var data = await res.json();
+    if (data.status) { aiStatus = data.status; aiStatusAt = Date.now(); }
+    if (!data.success) throw new Error(data.message || 'AI Banggus gagal menjawab');
+    aiHistory.push({ role: 'assistant', content: data.reply || '', files: data.files || [], modelLabel: data.modelLabel || '' });
+    failed = false;
+    aiSaveHistory();
+  } catch (e) {
+    showToast(e.message || 'AI Banggus gagal menjawab', 'error', 4000);
+    aiLoadStatus();
+  } finally {
+    if (failed) {
+      aiHistory.pop();
+      inp.value = message; aiAutoGrow(inp);
+      if (pending) { aiPending = pending; aiRenderPending(); }
+    }
+    aiBusy = false; aiSetBusy(false); aiRender(); aiRenderStatus();
+  }
+}
+
+function aiRenderStatus() {
+  var el = document.getElementById('ai-status-text');
+  var box = document.getElementById('ai-limit-box');
+  var txt = document.getElementById('ai-limit-text');
+  var btn = document.getElementById('ai-reset-btn');
+  if (!el || !box) return;
+  var s = aiStatus;
+  if (!s) { el.innerText = 'Memuat limit...'; box.classList.add('hide'); return; }
+  if (s.unlimited) {
+    el.innerText = (s.isAdmin ? 'Admin' : 'VIP') + ' - AI tanpa batas';
+    box.classList.add('hide');
+    return;
+  }
+  var left = Math.max(0, Number(s.remaining) || 0);
+  var remainMs = Math.max(0, (Number(s.resetInMs) || 0) - (Date.now() - aiStatusAt));
+  if (left > 0) {
+    el.innerText = 'Sisa chat: ' + left + '/' + s.limit + (s.used > 0 ? ' - reset ' + aiFmtDuration(remainMs) : '');
+    box.classList.add('hide');
+  } else {
+    el.innerText = 'Limit AI habis - reset otomatis dalam ' + aiFmtDuration(remainMs);
+    txt.innerText = 'Limit AI kamu habis (' + s.limit + ' chat per ' + s.windowHours + ' jam). Tunggu ' + aiFmtDuration(remainMs) + ' atau reset sekarang. VIP bebas limit.';
+    btn.innerText = 'Reset limit AI (' + s.resetCostRequests + ' request)';
+    box.classList.remove('hide');
+  }
+  if (remainMs <= 0 && s.used > 0 && Date.now() - aiStatusAt > 2000) aiLoadStatus();
+}
+
+async function aiLoadStatus() {
+  if (!loggedInUsername) return;
+  aiStatusAt = Date.now();
+  try {
+    var res = await fetch('/api/ai/status?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
+    var data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal memuat limit AI');
+    if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
+    aiStatus = data.status; aiStatusAt = Date.now();
+    aiSetModels(data);
+    if (data.configured === false && isAdminUser) showToast('AI_API_KEY belum diisi di server.', 'error', 5000);
+  } catch (e) {
+    var el = document.getElementById('ai-status-text');
+    if (el && !aiStatus) el.innerText = 'Gagal memuat limit AI';
+  }
+  aiRenderStatus();
+}
+
+async function aiResetLimit() {
+  if (!aiStatus || aiStatus.unlimited) return;
+  if (!window.confirm('Reset limit AI sekarang? Ini memakai ' + aiStatus.resetCostRequests + ' request dari limit request akunmu.')) return;
+  var btn = document.getElementById('ai-reset-btn');
+  if (btn) btn.disabled = true;
+  try {
+    var res = await fetch('/api/ai/reset-limit', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') || '' })
+    });
+    var data = await res.json();
+    if (data.status) { aiStatus = data.status; aiStatusAt = Date.now(); }
+    if (!data.success) throw new Error(data.message || 'Gagal mereset limit AI');
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    showToast(data.message || 'Limit AI berhasil direset', 'success');
+  } catch (e) { showToast(e.message || 'Gagal mereset limit AI', 'error', 4000); }
+  finally { if (btn) btn.disabled = false; aiRenderStatus(); }
+}
+
+function aiClearChat() {
+  if (!aiHistory.length) return;
+  if (!window.confirm('Hapus semua chat AI di perangkat ini?')) return;
+  aiHistory = []; aiSaveHistory(); aiRender();
+}
+
+function aiOpenView() {
+  aiFit(); aiToggleSheet(false);
+  if (aiLoadedFor !== loggedInUsername) { aiHistory = []; aiLoadHistory(); }
+  aiRender(); aiRenderPending(); aiRenderStatus(); aiLoadStatus();
+  if (aiTimer) clearInterval(aiTimer);
+  aiTimer = setInterval(function() {
+    if (currentView !== 'aiBanggus') { clearInterval(aiTimer); aiTimer = null; return; }
+    aiRenderStatus();
+  }, 1000);
+}
+
+// Tambahan AI: format jawaban, pilih model, ukuran layar HP, admin model
+(${aiClientScript.toString()})();
 
 // ====== VISIBILITAS FITUR OTOMATIS ======
 // Fitur yang dinonaktifkan admin langsung hilang (menu + halaman) tanpa pesan "fitur dinonaktifkan".
-const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', hdvideo:'hdvideo', capcutpro:'capcutPro', nglSpam:'nglSpam' };
-const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'nglSpam'];
-const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', hdvideo:'section-hdvideo', capcutpro:'section-capcutpro', nglSpam:'section-nglSpam' };
+const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', hdvideo:'hdvideo', capcutpro:'capcutPro', instagramLikes:'instagramLikes', aiBanggus:'aiBanggus' };
+const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'instagramLikes', 'aiBanggus'];
+const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', hdvideo:'section-hdvideo', capcutpro:'section-capcutpro', instagramLikes:'section-instagramLikes', aiBanggus:'section-aiBanggus' };
 let featureAccessMap = null;
 let featureVisibilityTimer = null;
 
@@ -3375,8 +4840,8 @@ async function loadAdminFeatureAccess() {
     const res = await fetch('/api/admin/feature-access?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal');
-    const featureOrder = ['generator','hdfoto','hdvideo','capcutPro','nglSpam'];
-    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', nglSpam:'NGL Spam' };
+    const featureOrder = ['generator','hdfoto','hdvideo','capcutPro','instagramLikes','aiBanggus'];
+    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', instagramLikes:'Instagram Likes', aiBanggus:'AI Banggus' };
     box.innerHTML = featureOrder.map(id => {
       const f = data.features[id] || {enabled:true,vipOnly:false};
       return '<div style="padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;"><div><b>' + escapeHtml(names[id] || id) + '</b><div style="font-size:9.5px;color:var(--text-2);">Atur akses fitur user</div></div><span class="badge ' + (f.enabled ? 'badge-ok' : 'badge-err') + '">' + (f.enabled ? 'AKTIF' : 'MATI') + (f.vipOnly ? ' • VIP' : '') + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px;"><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,false)">Semua User</button><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,true)">VIP Saja</button><button class="btn btn-ghost btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',false,' + (!!f.vipOnly) + ')">Nonaktifkan</button></div></div>';
@@ -3408,7 +4873,7 @@ function normalizeClientFeaturePath(p) {
 
 function featureUrlSync(viewName) {
   if (featureUrlSilent) return;
-  if ((viewName === 'admin' || viewName === 'analytics') && !isAdminUser) return;
+  if ((viewName === 'admin' || viewName === 'analytics' || viewName === 'adminAi') && !isAdminUser) return;
   var target = FEATURE_PATHS[viewName];
   if (!target || location.pathname === target) return;
   try { history.pushState({ view: viewName }, '', target); } catch (e) {}
@@ -3427,7 +4892,7 @@ function applyFeatureRoute() {
   var view = FEATURE_ROUTE_MAP[normalizeClientFeaturePath(location.pathname)];
   if (!view) return;
   if (isFeatureHidden(VIEW_FEATURE_ID[view])) view = getFallbackView();
-  if ((view === 'admin' || view === 'analytics') && !isAdminUser) {
+  if ((view === 'admin' || view === 'analytics' || view === 'adminAi') && !isAdminUser) {
     showToast('Akses ditolak!', 'error');
     try { history.replaceState({ view: 'generator' }, '', FEATURE_PATHS.generator); } catch (e) {}
     return;
@@ -3441,7 +4906,7 @@ function applyFeatureRoute() {
 window.addEventListener('popstate', function() {
   if (!loggedInUsername) return;
   var view = FEATURE_ROUTE_MAP[normalizeClientFeaturePath(location.pathname)] || 'generator';
-  if ((view === 'admin' || view === 'analytics') && !isAdminUser) view = 'generator';
+  if ((view === 'admin' || view === 'analytics' || view === 'adminAi') && !isAdminUser) view = 'generator';
   openFeatureView(view);
 });
 
@@ -3482,8 +4947,8 @@ function renderMyOrders() {
   document.getElementById('my-orders-am').innerText = Number(amCount).toLocaleString('id-ID');
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">' + (search ? 'Tidak cocok' : 'Belum ada') + '</p>'; return; }
   container.innerHTML = filtered.map(o => {
-        const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'hdvideo' ? 'HD Video' : o.type === 'capcut' ? 'CapCut Pro' : o.type === 'ngl' ? 'NGL Spam' : o.type === 'apk' ? 'APK Build' : 'Unknown';
-    const typeBadge = o.type === 'am' ? 'badge-accent' : (o.type === 'hd' || o.type === 'hdvideo') ? 'badge-ok' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
+        const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'hdvideo' ? 'HD Video' : o.type === 'capcut' ? 'CapCut Pro' : o.type === 'ngl' ? 'NGL Spam' : o.type === 'instagram-likes' ? 'Instagram Likes' : o.type === 'apk' ? 'APK Build' : 'Unknown';
+    const typeBadge = o.type === 'am' ? 'badge-accent' : (o.type === 'hd' || o.type === 'hdvideo') ? 'badge-ok' : o.type === 'instagram-likes' ? 'badge-info' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     return '<div class="hist-item">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
@@ -3558,7 +5023,7 @@ const HD_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 function updateHdQuotaDisplay() {
   const el = document.getElementById('hd-quota-display');
   if (el) {
-    { const remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'white' : 'var(--err)'; }
+    { const remain = Math.max(0, userQuotaData.totalQuota - userQuotaData.usedQuota); el.innerText = remain; el.style.color = remain > 0 ? 'var(--text-0)' : 'var(--err)'; }
   }
   const resetEl = document.getElementById('hd-reset-display');
   if (resetEl) resetEl.innerText = isAdminUser ? '∞' : 'Reset 3 hari setelah habis';
@@ -4147,7 +5612,7 @@ function applySession(data) {
   loadGlobalChat();
   chatRefreshInterval = setInterval(() => { if (!isPageVisible) return; if (currentView !== 'chat') checkNewChatMessages(); else loadGlobalChat(); }, CACHE_DURATION.chat);
   const roleBadge = document.getElementById('role-badge');
-  if (data.isAdmin) { roleBadge.className = 'badge badge-warn'; roleBadge.innerText = 'Admin'; document.getElementById('nav-admin-btn').classList.remove('hide'); document.getElementById('nav-analytics-btn').classList.remove('hide'); }
+  if (data.isAdmin) { roleBadge.className = 'badge badge-warn'; roleBadge.innerText = 'Admin'; document.getElementById('nav-admin-btn').classList.remove('hide'); document.getElementById('nav-analytics-btn').classList.remove('hide'); const nai = document.getElementById('nav-adminai-btn'); if (nai) nai.classList.remove('hide'); }
   else if (data.isVip) { roleBadge.className = 'badge badge-accent'; roleBadge.innerText = 'VIP'; }
   else { roleBadge.className = 'badge badge-muted'; roleBadge.innerText = 'User'; }
   refreshFeatureVisibility().then(function() { try { applyFeatureRoute(); } catch (e) {} }, function() { try { applyFeatureRoute(); } catch (e) {} });
@@ -4884,7 +6349,7 @@ async function removeProfileAvatar() {
 function hexToRgba(hex, alpha) {
   const h = String(hex || '').replace('#','');
   const n = parseInt(h.length === 3 ? h.split('').map(x => x+x).join('') : h, 16);
-  if (!Number.isFinite(n)) return 'rgba(139,124,246,' + alpha + ')';
+  if (!Number.isFinite(n)) return 'rgba(59,125,230,' + alpha + ')';
   return 'rgba(' + ((n>>16)&255) + ',' + ((n>>8)&255) + ',' + (n&255) + ',' + alpha + ')';
 }
 function applyUserTheme(color, persist) {
@@ -4897,8 +6362,8 @@ function applyUserTheme(color, persist) {
   if (persist !== false && loggedInUsername) localStorage.setItem('am_user_theme_color_' + String(loggedInUsername).toLowerCase(), c);
   const input = document.getElementById('theme-color-input'); if (input) input.value = c;
 }
-function loadUserTheme() { applyUserTheme(localStorage.getItem('am_user_theme_color_' + String(loggedInUsername || '').toLowerCase()) || '#8b7cf6', false); }
-function resetUserTheme() { localStorage.removeItem('am_user_theme_color_' + String(loggedInUsername || '').toLowerCase()); applyUserTheme('#8b7cf6', false); showToast('Warna dikembalikan ke default.', 'success'); }
+function loadUserTheme() { applyUserTheme(localStorage.getItem('am_user_theme_color_' + String(loggedInUsername || '').toLowerCase()) || '#3b7de6', false); }
+function resetUserTheme() { localStorage.removeItem('am_user_theme_color_' + String(loggedInUsername || '').toLowerCase()); applyUserTheme('#3b7de6', false); showToast('Warna dikembalikan ke default.', 'success'); }
 function renderReferralProfile(code, used) {
   const codeView = document.getElementById('referral-code-view');
   const inputWrap = document.getElementById('referral-input-wrap');
@@ -4990,7 +6455,7 @@ function updateResetTimerDisplay(data) {
   const el = document.getElementById('reset-timer-display');
   if (!el) return;
   el.innerText = remain.toLocaleString('id-ID') + ' request';
-  el.style.color = remain > 0 ? 'white' : 'var(--err)';
+  el.style.color = remain > 0 ? 'var(--text-0)' : 'var(--err)';
 }
 
 function initFileDrop() {
@@ -5233,7 +6698,7 @@ function renderUserList() {
   container.innerHTML = filtered.map(u => {
     let badgeClass = 'badge-muted', badgeText = 'User', borderColor = 'var(--line-2)';
     if (u.isAdmin) { badgeClass = 'badge-warn'; badgeText = 'Admin'; borderColor = 'rgba(251,191,36,0.4)'; }
-    else if (u.isVip) { badgeClass = 'badge-accent'; badgeText = 'VIP'; borderColor = 'rgba(139,124,246,0.45)'; }
+    else if (u.isVip) { badgeClass = 'badge-accent'; badgeText = 'VIP'; borderColor = 'rgba(59,125,230,0.45)'; }
     var fmt = function(n) { return Number(n || 0).toLocaleString('id-ID'); };
     let quotaText = fmt(u.usedRequests) + '/' + fmt(u.totalRequests) + ' request' + (u.bonusRequests > 0 ? ' (+' + fmt(u.bonusRequests) + ' bonus)' : '');
     let quotaColor = u.isAdmin ? 'var(--warn)' : (u.isVip ? 'var(--accent)' : 'var(--info)');
@@ -5541,7 +7006,7 @@ function renderUserAnnouncements(data) {
   if (!container) return;
   if (data.success && Object.keys(data.announcements).length > 0) {
     const entries = Object.entries(data.announcements).sort((a,b) => b[1].timestamp - a[1].timestamp);
-    container.innerHTML = entries.map(([id, val]) => '<div style="padding:11px 13px; background:var(--accent-soft); border:1px solid rgba(139,124,246,0.2); border-radius:9px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="font-size:11.5px; font-weight:700; color:var(--accent);">' + escapeHtml(val.title) + '</div><div class="mono" style="font-size:9px; color:var(--text-2);">' + new Date(val.timestamp).toLocaleDateString('id-ID') + '</div></div><div style="font-size:11px; color:var(--text-1); line-height:1.5; white-space:pre-line;">' + escapeHtml(val.content) + '</div></div>').join('');
+    container.innerHTML = entries.map(([id, val]) => '<div style="padding:11px 13px; background:var(--accent-soft); border:1px solid rgba(59,125,230,0.2); border-radius:9px;"><div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:5px;"><div style="font-size:11.5px; font-weight:700; color:var(--accent);">' + escapeHtml(val.title) + '</div><div class="mono" style="font-size:9px; color:var(--text-2);">' + new Date(val.timestamp).toLocaleDateString('id-ID') + '</div></div><div style="font-size:11px; color:var(--text-1); line-height:1.5; white-space:pre-line;">' + escapeHtml(val.content) + '</div></div>').join('');
   } else container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">Belum ada</p>';
 }
 
@@ -5884,7 +7349,7 @@ const server = http.createServer(async (req, res) => {
         let hvMeta;
         try { hvMeta = await hdVideoProbe(hvIn); }
         catch (e) { return jsonResponse(res, 500, { success: false, message: publicErr(e, 'Gagal membaca video') }); }
-        if (!hvMeta.width || !hvMeta.height) return jsonResponse(res, 400, { success: false, message: 'File bukan video yang valid.' });
+        if (!hvMeta.width || !hvMeta.height) return jsonResponse(res, 400, { success: false, message: hvMeta.hint || 'File bukan video yang valid.' });
         let hvInSize = 0; try { hvInSize = fs.statSync(hvIn).size; } catch (e) {}
         if (hvChunkDir) { hvChunkCleanup(hvChunkDir); hvChunkDir = ''; }
         if (hvMeta.duration > HV_MAX_SECONDS + 0.5) return jsonResponse(res, 400, { success: false, message: 'Durasi video maksimal ' + HV_MAX_SECONDS + ' detik.' });
@@ -6152,7 +7617,7 @@ const server = http.createServer(async (req, res) => {
       const adminObj = await getUserFromDb(username);
       if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
       const featureKey = resolveFeatureId(p.featureId);
-      if (!featureKey) return jsonResponse(res, 400, { success:false, message:'Fitur ini tidak bisa diatur admin. Hanya AM, HD Foto, HD Video, CapCut, dan NGL.' });
+      if (!featureKey) return jsonResponse(res, 400, { success:false, message:'Fitur ini tidak bisa diatur admin.' });
       const settings = await getFeatureAccessFromDb();
       settings[featureKey] = { enabled: !!p.enabled, vipOnly: !!p.vipOnly };
       await saveFeatureAccessToDb(settings);
@@ -6181,32 +7646,223 @@ const server = http.createServer(async (req, res) => {
         jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'CapCut Pro gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.' : 'CapCut Pro gagal: ' + publicErr(apiErr) });
       }
 
-    } else if (parsedUrl.pathname === '/api/ngl-spam' && req.method === 'GET') {
+    } else if (parsedUrl.pathname === '/api/ai/status' && req.method === 'GET') {
       const requester = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
       const token = parsedUrl.searchParams.get('token') || '';
       if (!requester || !(await validateSessionToken(requester, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
-      if (currentServerStatus !== 'online') return jsonResponse(res, 503, { success:false, message:'Server offline!' });
-      let quota;
-      try { quota = await consumeFeatureQuota(requester, 'nglSpam'); }
+      const userObj = await getUserFromDb(requester);
+      if (!userObj) return jsonResponse(res, 403, { success:false, message:'User tidak valid!' });
+      const access = await getFeatureAccessFromDb();
+      const feat = access.aiBanggus || { enabled: true, vipOnly: false };
+      const picker = aiModelsForUser(await aiGetCatalog(false), userObj);
+      jsonResponse(res, 200, { success:true, enabled: !!feat.enabled, vipOnly: !!feat.vipOnly, configured: !!AI_API_KEY, status: aiStatusFromUser(userObj), models: picker.models, defaultModel: picker.defaultModel });
+
+    } else if (parsedUrl.pathname === '/api/admin/ai-models' && req.method === 'GET') {
+      const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
+      if (!(await validateSessionToken(username, parsedUrl.searchParams.get('token') || ''))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid.' });
+      const adminObj = await getUserFromDb(username);
+      if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
+      const data = await aiGetCatalog(parsedUrl.searchParams.get('refresh') === '1');
+      jsonResponse(res, 200, { success:true, settings: data.settings, models: data.catalog, removed: data.removed, source: data.source, error: data.error });
+
+    } else if ((parsedUrl.pathname === '/api/admin/ai-models' || parsedUrl.pathname === '/api/admin/ai-models/test') && req.method === 'POST') {
+      let p;
+      try { p = JSON.parse(await readBody(req) || '{}'); }
+      catch (e) { return jsonResponse(res, 400, { success:false, message:'Format request tidak valid.' }); }
+      const username = String(p.username || '').toLowerCase();
+      if (!(await validateSessionToken(username, String(p.token || '')))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid.' });
+      const adminObj = await getUserFromDb(username);
+      if (!adminObj || !adminObj.isAdmin) return jsonResponse(res, 403, { success:false, message:'Akses ditolak!' });
+      if (parsedUrl.pathname === '/api/admin/ai-models/test') {
+        const model = String(p.model || '');
+        if (!aiValidModelId(model)) return jsonResponse(res, 400, { success:false, message:'ID model tidak valid.' });
+        const r = await aiCheckModel(model);
+        return jsonResponse(res, 200, { success: r.result === 'ok', result: r.result, message: model + ': ' + r.message });
+      }
+      if (p.restore) {
+        await aiRestoreRemovedModels();
+        const restored = await aiGetCatalog(true);
+        return jsonResponse(res, 200, { success:true, settings: restored.settings, models: restored.catalog, removed: restored.removed, source: restored.source, error: restored.error });
+      }
+      if (p.deleteModel !== undefined) {
+        const id = String(p.deleteModel || '');
+        if (!aiValidModelId(id)) return jsonResponse(res, 400, { success:false, message:'ID model tidak valid.' });
+        await aiSetModelHealth(id, 'dihapus admin');
+        return jsonResponse(res, 200, { success:true });
+      }
+      if (p.applyIntelligence) {
+        const cur = await aiGetModelSettings();
+        const i = p.intelligence && typeof p.intelligence === 'object' ? p.intelligence : {};
+        const defaultModel = aiValidModelId(i.defaultModel) ? i.defaultModel : '';
+        if (defaultModel) {
+          const d = (await aiGetCatalog(false)).catalog.find(m => m.id === defaultModel);
+          if (!d || !d.enabled || d.vipOnly) return jsonResponse(res, 400, { success:false, message:'Model bawaan harus aktif dan tidak khusus VIP. Simpan pengaturan model dulu jika baru diubah.' });
+        }
+        const next = aiNormalizeModelSettings(Object.assign({}, cur, { defaultModel: defaultModel, thinking: i.thinking, fastOnly: !!i.fastOnly, webSearch: !!i.webSearch }));
+        await aiSaveModelSettings(next);
+        return jsonResponse(res, 200, { success:true, settings: { defaultModel: next.defaultModel, thinking: next.thinking, fastOnly: next.fastOnly, webSearch: next.webSearch } });
+      }
+      const settings = aiNormalizeModelSettings(p.settings);
+      if (settings.defaultModel) {
+        const d = settings.models.find(m => m.id === settings.defaultModel);
+        if (!d || !d.enabled || d.vipOnly) return jsonResponse(res, 400, { success:false, message:'Model bawaan harus aktif dan tidak khusus VIP.' });
+      }
+      // Pengaturan model yang sedang tersaring tidak ikut terhapus
+      const previous = await aiGetModelSettings();
+      const sent = new Set(settings.models.map(m => m.id));
+      settings.models = settings.models.concat(previous.models.filter(m => !sent.has(m.id)));
+      await aiSaveModelSettings(settings);
+      const customIds = settings.models.filter(m => m.custom).map(m => m.id);
+      if (customIds.length) await aiUpdateHealth(h => customIds.forEach(id => { if (h.get(id)) h.delete(id); }));
+      const data = await aiGetCatalog(false);
+      jsonResponse(res, 200, { success:true, settings: data.settings, models: data.catalog, removed: data.removed, source: data.source, error: data.error });
+
+    } else if (parsedUrl.pathname === '/api/ai/chat' && req.method === 'POST') {
+      let payload;
+      try { payload = JSON.parse(await readBody(req) || '{}'); }
+      catch (e) { return jsonResponse(res, 400, { success:false, message:'Format request tidak valid.' }); }
+      const requester = String(payload.username || '').toLowerCase();
+      const token = String(payload.token || '');
+      if (!requester || !(await validateSessionToken(requester, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      let access;
+      try { access = await checkFeatureAccessForUser(requester, 'aiBanggus'); }
       catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
-      const targetUsername = String(parsedUrl.searchParams.get('targetUsername') || '').trim().replace(/^@+/, '');
-      const message = String(parsedUrl.searchParams.get('message') || '').trim();
-      const countRaw = String(parsedUrl.searchParams.get('count') || '10').trim();
-      const count = Math.max(1, Math.min(100, Number(countRaw) || 10));
-      if (!targetUsername) { try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch(e) {} return jsonResponse(res, 400, { success:false, message:'Username NGL wajib diisi.' }); }
-      if (!message) { try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch(e) {} return jsonResponse(res, 400, { success:false, message:'Message wajib diisi.' }); }
+      if (currentServerStatus !== 'online' && !access.userObj.isAdmin) return jsonResponse(res, 503, { success:false, message:'Server offline!' });
+      if (!AI_API_KEY) return jsonResponse(res, 503, { success:false, message:'AI Banggus belum diaktifkan admin.' });
+
+      const message = String(payload.message || '').trim().slice(0, 8000);
+      let image = '';
+      if (payload.image) {
+        image = String(payload.image);
+        if (image.length > 5500000 || !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+\/=]+$/i.test(image))
+          return jsonResponse(res, 400, { success:false, message:'Format foto tidak valid atau terlalu besar.' });
+      }
+      let attachment = null;
+      if (payload.attachment && typeof payload.attachment === 'object' && payload.attachment.text) {
+        attachment = { name: aiSafeFileName(payload.attachment.name), text: String(payload.attachment.text).slice(0, 60000) };
+      }
+      if (!message && !image && !attachment) return jsonResponse(res, 400, { success:false, message:'Pesan tidak boleh kosong.' });
+
+      const unlimited = aiIsUnlimited(access.userObj);
+
+      // Pilih model & cek haknya SEBELUM limit dipotong
+      let modelData, model;
       try {
-        const apiUrl = NGL_API_URL + '?username=' + encodeURIComponent(targetUsername) + '&message=' + encodeURIComponent(message) + '&count=' + encodeURIComponent(count) + '&apikey=' + encodeURIComponent(NGL_API_KEY);
-        await externalJsonGet(apiUrl, 120000, 'Server sedang bermasalah, coba lagi nanti');
-        try { const oid = generateOrderId('NG'); await saveOrderToDb(oid, { orderId: oid, username: requester, type: 'ngl', detail: 'NGL Spam • @' + targetUsername + ' • ' + count + ' pesan', result: 'NGL Spam berhasil diproses', timestamp: Date.now(), quotaEntry: quota.quotaEntry }); } catch (e) {}
+        modelData = await aiGetCatalog(false);
+        model = aiPickModel(modelData, access.userObj, String(payload.model || ''));
+      } catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message: e.statusCode ? e.message : 'Gagal memuat model AI.' }); }
+
+      // Pertanyaan identitas dijawab langsung (tidak memotong limit AI)
+      if (!image && !attachment) {
+        const quick = aiIdentityShortcut(message);
+        if (quick) return jsonResponse(res, 200, { success:true, reply: quick, files: [], status: aiStatusFromUser(access.userObj) });
+      }
+
+      if (!unlimited) {
+        let reserved;
+        try { reserved = await aiReserve(requester); }
+        catch (e) { return jsonResponse(res, 500, { success:false, message:'Gagal memeriksa limit AI, coba lagi.' }); }
+        if (!reserved.ok) {
+          const fresh = await getUserFromDb(requester);
+          const st = aiStatusFromUser(fresh || access.userObj);
+          return jsonResponse(res, 429, { success:false, limitReached:true, message:'Limit AI kamu habis. Tunggu reset otomatis atau reset sekarang dengan ' + st.resetCostRequests + ' request.', status: st });
+        }
+      }
+
+      const turns = [];
+      let historyChars = 0;
+      (Array.isArray(payload.history) ? payload.history : []).slice(-AI_MAX_HISTORY).reverse().forEach(h => {
+        if (!h || (h.role !== 'user' && h.role !== 'assistant') || historyChars >= AI_MAX_HISTORY_CHARS) return;
+        const text = String(h.content || '').slice(0, 30000);
+        historyChars += text.length;
+        turns.unshift({ role: h.role, text: text });
+      });
+      let userText = message || (image ? 'Tolong lihat foto ini.' : 'Tolong baca file ini.');
+      if (attachment) userText = 'File terlampir "' + attachment.name + '":\n----\n' + attachment.text + '\n----\n\n' + userText;
+      turns.push({ role: 'user', text: userText, image: image });
+
+      try {
+        const rawReply = await aiAsk(turns, model.id, modelData.settings);
+        const parsed = aiExtractFiles(rawReply);
+        const fresh = await getUserFromDb(requester);
+        console.log('[AI BANGGUS] ' + requester + ' model=' + model.id + (unlimited ? ' (unlimited)' : '') + ' files=' + parsed.files.length);
+        jsonResponse(res, 200, { success:true, reply: parsed.text || (parsed.files.length ? 'Ini file yang kamu minta.' : rawReply), files: parsed.files, model: model.id, modelLabel: model.label, status: aiStatusFromUser(fresh || access.userObj) });
+      } catch (aiErr) {
+        if (!unlimited) await aiRefund(requester);
+        if (aiErr && aiErr.broken) { try { await aiSetModelHealth(model.id, aiErr.broken); } catch (e) {} }
+        console.error('[AI BANGGUS] Error:', aiErr && aiErr.message);
+        const fresh = await getUserFromDb(requester);
+        jsonResponse(res, 502, { success:false, message: publicErr(aiErr, 'AI Banggus sedang bermasalah, coba lagi nanti'), status: aiStatusFromUser(fresh || access.userObj) });
+      }
+
+    } else if (parsedUrl.pathname === '/api/ai/reset-limit' && req.method === 'POST') {
+      let payload;
+      try { payload = JSON.parse(await readBody(req) || '{}'); }
+      catch (e) { return jsonResponse(res, 400, { success:false, message:'Format request tidak valid.' }); }
+      const requester = String(payload.username || '').toLowerCase();
+      const token = String(payload.token || '');
+      if (!requester || !(await validateSessionToken(requester, token))) return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      let access;
+      try { access = await checkFeatureAccessForUser(requester, 'aiBanggus'); }
+      catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
+      const before = aiStatusFromUser(access.userObj);
+      if (before.unlimited) return jsonResponse(res, 400, { success:false, message:'Akunmu VIP/admin, AI tanpa batas. Tidak perlu reset.', status: before });
+      if (before.used <= 0) return jsonResponse(res, 400, { success:false, message:'Limit AI kamu masih penuh, belum perlu direset.', status: before });
+      try {
+        const u = await aiResetWithRequests(requester);
+        const used = u.activatedEmails ? u.activatedEmails.length : 0;
+        const total = Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0);
+        jsonResponse(res, 200, { success:true, message:'Limit AI berhasil direset. ' + (AI_RESET_COST_POINTS * 10) + ' request terpakai.', status: aiStatusFromUser(u), quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+      } catch (e) {
+        jsonResponse(res, e.statusCode || 500, { success:false, message: e.message || 'Gagal mereset limit AI.', status: before });
+      }
+
+    } else if (parsedUrl.pathname === '/api/instagram-likes' && req.method === 'POST') {
+      let payload;
+      try { payload = JSON.parse(await readBody(req) || '{}'); }
+      catch (e) { return jsonResponse(res, 400, { success:false, message:'Format request tidak valid.' }); }
+      const requester = String(payload.username || '').toLowerCase();
+      const token = String(payload.token || '');
+      if (!requester || !(await validateSessionToken(requester, token)))
+        return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      if (currentServerStatus !== 'online') return jsonResponse(res, 503, { success:false, message:'Server offline!' });
+      const postUrl = String(payload.postUrl || '').trim();
+      const quantity = Number(payload.quantity || 20);
+      const speed = Number(payload.speed === undefined ? -1 : payload.speed);
+      if (!/^https?:\/\/(www\.)?instagram\.com\/(p|reel|reels|tv)\/[A-Za-z0-9_-]+\/?/i.test(postUrl))
+        return jsonResponse(res, 400, { success:false, message:'URL postingan Instagram tidak valid.' });
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000 || ![-1, 0, 1].includes(speed))
+        return jsonResponse(res, 400, { success:false, message:'Jumlah likes atau speed tidak valid.' });
+      let quota;
+      try { quota = await consumeFeatureQuota(requester, 'instagramLikes'); }
+      catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
+      try {
+        await requestLeofameInstagramLikes(postUrl, quantity, speed);
+        try {
+          const oid = generateOrderId('IG');
+          await saveOrderToDb(oid, {
+            orderId: oid, username: requester, type: 'instagram-likes',
+            detail: 'Instagram Likes • ' + quantity + ' likes • ' + postUrl,
+            result: 'Instagram Likes berhasil diproses', timestamp: Date.now(),
+            quotaEntry: quota.quotaEntry
+          });
+        } catch (e) { console.error('[INSTAGRAM LIKES] Gagal menyimpan riwayat:', e.message); }
         const u = await getUserFromDb(requester);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
-        jsonResponse(res, 200, { success:true, message:'NGL Spam berhasil diproses.', quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) } });
+        return jsonResponse(res, 200, {
+          success:true, message:'Instagram Likes berhasil diproses.',
+          quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) }
+        });
       } catch (apiErr) {
         let refilled = false;
         try { refilled = await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
-        jsonResponse(res, 502, { success:false, refilled, message: refilled ? 'NGL Spam gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.' : 'NGL Spam gagal: ' + publicErr(apiErr) });
+        return jsonResponse(res, 502, {
+          success:false, refilled,
+          message: refilled
+            ? 'Instagram Likes gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.'
+            : 'Instagram Likes gagal: ' + publicErr(apiErr)
+        });
       }
 
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
@@ -7161,6 +8817,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
+  setTimeout(() => { aiGetCatalog(true).catch(e => console.error('[AI BANGGUS] Cek awal model gagal: ' + e.message)); }, 3000);
   console.log('\n╔══════════════════════════════════════════════════════════════╗');
   console.log('║  AM Premium Banggus v7.3                                     ║');
   console.log('║  http://localhost:' + PORT + '                                       ║');
