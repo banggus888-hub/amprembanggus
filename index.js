@@ -1866,9 +1866,6 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   <div id="banggus-ai-admin">
     <div class="bai-admin-top"><b>Kontrol AI Banggus</b><label class="bai-check"><input id="banggus-ai-enabled" type="checkbox"> AI aktif</label></div>
     <div class="bai-admin-grid">
-      <label>Limit gratis / hari<input id="banggus-ai-limit" type="number" min="1" max="500"></label>
-      <label>Biaya perpanjangan (request)<input id="banggus-ai-cost" type="number" min="1"></label>
-      <label>Durasi perpanjangan (jam)<input id="banggus-ai-hours" type="number" min="1" max="720"></label>
       <label>Level user biasa<select id="banggus-free-level"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
       <label>Level VIP<select id="banggus-vip-level"><option value="low">Rendah</option><option value="medium">Sedang</option><option value="high">Tinggi</option></select></label>
     </div>
@@ -1881,13 +1878,26 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
 
   <footer class="bai-composer">
     <div id="banggus-ai-attach" class="bai-attach hide"><span id="banggus-ai-file-name"></span><button type="button" onclick="BanggusAI.removeFile()" aria-label="Hapus lampiran">&times;</button></div>
+    <div id="banggus-ai-img-attach" class="bai-attach hide"><div class="bai-attach-main"><img id="banggus-ai-thumb" alt="Pratinjau foto"><span id="banggus-ai-img-name"></span></div><button type="button" onclick="BanggusAI.removeImage()" aria-label="Hapus foto">&times;</button></div>
     <div class="bai-input-row">
       <label class="bai-icon bai-clip" title="Lampirkan file teks" aria-label="Lampirkan file teks"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><input id="banggus-ai-file" type="file" accept=".txt,.md,.csv,.json,.js,.html,.css,.py,.log,text/plain" onchange="BanggusAI.fileChanged(this)"></label>
+      <label class="bai-icon bai-clip" title="Kirim foto (PNG/JPG)" aria-label="Kirim foto PNG atau JPG"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg><input id="banggus-ai-photo" type="file" accept="image/png,image/jpeg" onchange="BanggusAI.photoChanged(this)"></label>
+      <button type="button" class="bai-icon" onclick="BanggusAI.openCamera()" title="Ambil foto dari kamera" aria-label="Ambil foto dari kamera"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></button>
+      <input id="banggus-ai-cam-fallback" type="file" accept="image/*" capture="environment" style="display:none" onchange="BanggusAI.photoChanged(this)">
       <textarea id="banggus-ai-input" rows="1" maxlength="12000" placeholder="Tulis pesan ke Banggus..." aria-label="Pesan"></textarea>
       <button type="button" id="banggus-ai-send" class="bai-send" onclick="BanggusAI.send()" aria-label="Kirim"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>
     </div>
-    <div class="bai-foot"><span>Enter kirim &middot; Shift+Enter baris baru</span><button type="button" id="banggus-ai-extend" onclick="BanggusAI.extend()">Perpanjang AI (20 request)</button></div>
+    <div class="bai-foot"><span>Enter kirim &middot; Shift+Enter baris baru</span></div>
   </footer>
+
+  <div id="banggus-ai-cam" role="dialog" aria-modal="true" aria-label="Kamera">
+    <video id="banggus-ai-video" playsinline muted autoplay></video>
+    <div class="bai-cam-bar">
+      <button type="button" class="bai-cam-btn" onclick="BanggusAI.closeCamera()">Batal</button>
+      <button type="button" class="bai-cam-shot" onclick="BanggusAI.takePhoto()" aria-label="Ambil foto"></button>
+      <button type="button" class="bai-cam-btn" onclick="BanggusAI.switchCamera()">Ganti kamera</button>
+    </div>
+  </div>
 </div>
 </section>
 <style>
@@ -1995,6 +2005,16 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
 @keyframes baiBounce{0%,80%,100%{transform:translateY(0);opacity:.45}40%{transform:translateY(-5px);opacity:1}}
 @keyframes baiPulse{0%,100%{opacity:1}50%{opacity:.35}}
 @media(max-width:560px){.bai-bar{flex-wrap:wrap}#banggus-ai-model{flex:1 1 100%}.bai-quota{align-items:stretch}.bai-meter{max-width:none}.bai-body{max-width:92%}.bai-foot span{display:none}.bai-foot{justify-content:flex-end}.banggus-model-card{grid-template-columns:1fr}}
+.bai-attach-main{display:flex;align-items:center;gap:8px;min-width:0}
+.bai-attach img{width:36px;height:36px;object-fit:cover;border-radius:6px;flex:none}
+.bai-msg-img{display:block;max-width:220px;max-height:220px;border-radius:12px;margin-bottom:6px;object-fit:cover}
+#banggus-ai-cam{display:none;position:fixed;inset:0;z-index:9995;background:#000;flex-direction:column}
+#banggus-ai-cam.open{display:flex}
+#banggus-ai-video{flex:1;min-height:0;width:100%;object-fit:contain;background:#000}
+.bai-cam-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:16px 18px calc(16px + env(safe-area-inset-bottom,0px));background:rgba(0,0,0,.9)}
+.bai-cam-shot{width:64px;height:64px;border-radius:50%;border:4px solid #fff;background:rgba(255,255,255,.28);cursor:pointer;flex:none}
+.bai-cam-shot:active{background:#fff}
+.bai-cam-btn{padding:10px 14px;border-radius:10px;border:1px solid rgba(255,255,255,.35);background:transparent;color:#fff;font:inherit;font-size:13px;cursor:pointer}
 @media(prefers-reduced-motion:reduce){.bai-msg,.bai-typing i,.bai-dot{animation:none!important}.bai-messages{scroll-behavior:auto}}
 </style>
 <script>
@@ -2003,7 +2023,7 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
  var LOGO='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>';
  var SUGGEST=['Tulis caption promosi yang singkat dan menarik','Jelaskan sesuatu dengan bahasa yang sederhana','Bantu saya memperbaiki kode program','Beri ide konten video pendek'];
  var TEXT_EXT=/\.(txt|md|csv|json|js|html|css|py|log)$/i;
- var state={file:null,history:[],msgs:[],settings:null,adminSettings:null,busy:false,restoredFor:null,adminLoaded:false};
+ var state={file:null,image:null,history:[],msgs:[],settings:null,adminSettings:null,busy:false,restoredFor:null,adminLoaded:false};
  function el(id){return document.getElementById(id);}
  function auth(){return {username:localStorage.getItem('savedUsername')||'',token:localStorage.getItem('authToken')||''};}
  function toast(m,t){if(typeof showToast==='function')showToast(m,t||'error',3500);}
@@ -2074,13 +2094,8 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   if(cls)m.setAttribute('data-s',cls);else m.removeAttribute('data-s');
  }
  function updateQuota(d){
-  var ext=Number(d.extensionUntil||0)>Date.now(),txt,pct,cls='';
-  if(d.vip){txt='VIP \u00b7 tanpa batas';pct=100;cls='ok';}
-  else if(ext){txt='Diperpanjang hingga '+fmtDateTime(d.extensionUntil);pct=100;cls='ok';}
-  else{var used=Number(d.used||0),lim=Number(d.limit||0)||1;txt=used+' / '+lim+' pesan hari ini';pct=Math.min(100,Math.round(used/lim*100));cls=pct>=100?'err':(pct>=80?'warn':'');}
-  setQuota(txt,pct,cls);
-  var eb=el('banggus-ai-extend');
-  if(eb){eb.classList.toggle('hide',!!d.vip);eb.textContent='Perpanjang AI ('+(d.extensionCost||20)+' request)';}
+  setQuota(d.vip?'VIP \u00b7 tanpa batas':'Tanpa batas untuk semua user',100,'ok');
+  var eb=el('banggus-ai-extend');if(eb)eb.classList.add('hide');
  }
  function setBusy(b){
   el('banggus-ai-send').disabled=b;
@@ -2093,10 +2108,56 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   if(state.file){el('banggus-ai-file-name').textContent='\ud83d\udcce '+state.file.name+' ('+Math.max(1,Math.round(state.file.size/1024))+' KB)';box.classList.remove('hide');}
   else{el('banggus-ai-file-name').textContent='';box.classList.add('hide');}
  }
+ function showImage(){
+  var box=el('banggus-ai-img-attach');
+  if(state.image){el('banggus-ai-thumb').src=state.image.preview;el('banggus-ai-img-name').textContent=(state.image.name||'Foto');box.classList.remove('hide');}
+  else{el('banggus-ai-thumb').removeAttribute('src');el('banggus-ai-img-name').textContent='';box.classList.add('hide');}
+ }
+ function jpegOf(src,q){
+  var c=document.createElement('canvas');c.width=src.width;c.height=src.height;
+  var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(src,0,0);
+  return c.toDataURL('image/jpeg',q);
+ }
+ function imageToPayload(file){
+  return new Promise(function(resolve,reject){
+   var url=URL.createObjectURL(file),img=new Image();
+   img.onload=function(){
+    var max=1280,w=img.naturalWidth||1,h=img.naturalHeight||1,s=Math.min(1,max/Math.max(w,h));
+    var c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*s));c.height=Math.max(1,Math.round(h*s));
+    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    URL.revokeObjectURL(url);
+    var isPng=/png/i.test(file.type)||/\.png$/i.test(file.name||'');
+    var out=isPng?c.toDataURL('image/png'):jpegOf(c,0.85);
+    if(out.length>3500000)out=jpegOf(c,0.8);
+    resolve({name:file.name||'foto',data:out,preview:out});
+   };
+   img.onerror=function(){URL.revokeObjectURL(url);reject(new Error('Gagal membaca foto. Pastikan formatnya PNG atau JPG.'));};
+   img.src=url;
+  });
+ }
+ async function setImage(file){
+  if(!file)return;
+  if(!/^image\/(png|jpe?g)$/i.test(file.type)&&!/\.(png|jpe?g)$/i.test(file.name||''))return toast('Foto harus berformat PNG atau JPG.');
+  if(file.size>15*1024*1024)return toast('Ukuran foto terlalu besar (maksimal 15 MB).');
+  try{state.image=await imageToPayload(file);showImage();}catch(e){toast(e.message||'Gagal memproses foto.');}
+ }
+ var cam={stream:null,facing:'environment'};
+ function stopCam(){
+  if(cam.stream){cam.stream.getTracks().forEach(function(t){t.stop();});cam.stream=null;}
+  var v=el('banggus-ai-video');if(v)v.srcObject=null;
+  var box=el('banggus-ai-cam');if(box)box.classList.remove('open');
+ }
+ async function startCam(){
+  if(cam.stream){cam.stream.getTracks().forEach(function(t){t.stop();});cam.stream=null;}
+  var v=el('banggus-ai-video');
+  cam.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:cam.facing},width:{ideal:1920},height:{ideal:1080}},audio:false});
+  v.srcObject=cam.stream;
+  try{await v.play();}catch(e){}
+ }
  function welcome(){
   var root=el('banggus-ai-messages');root.innerHTML='';
   var w=document.createElement('div');w.className='bai-welcome';
-  w.innerHTML='<div class="bai-logo bai-logo-lg">'+LOGO+'</div><h2>Halo, ada yang bisa dibantu?</h2><p>Tanya apa saja, minta dibuatkan teks, atau lampirkan file teks untuk dianalisis.</p><div class="bai-chips"></div>';
+  w.innerHTML='<div class="bai-logo bai-logo-lg">'+LOGO+'</div><h2>Halo, ada yang bisa dibantu?</h2><p>Tanya apa saja, minta dibuatkan teks, atau lampirkan file teks, kirim foto (PNG/JPG), atau ambil foto langsung dari kamera.</p><div class="bai-chips"></div>';
   var chips=w.querySelector('.bai-chips');
   SUGGEST.forEach(function(s){
    var b=document.createElement('button');b.type='button';b.className='bai-chip';b.textContent=s;
@@ -2116,6 +2177,7 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   var body=document.createElement('div');body.className='bai-body';
   var bub=document.createElement('div');bub.className='bai-bubble';
   if(role==='user')bub.textContent=content;else bub.innerHTML=render(content);
+  if(o.image){var im=document.createElement('img');im.className='bai-msg-img';im.src=o.image;im.alt='Foto terkirim';bub.insertBefore(im,bub.firstChild);}
   body.appendChild(bub);
   if(o.file&&o.file.url){
    var a=document.createElement('a');a.className='bai-file';a.href=o.file.url;a.download=o.file.name||'banggus.txt';
@@ -2164,8 +2226,10 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
    state.settings=d;
    var sel=el('banggus-ai-model'),want=sel.value||localStorage.getItem(modelKey())||'';
    sel.innerHTML='';
-   (d.models||[]).forEach(function(m){var o=document.createElement('option');o.value=m.id;o.textContent=m.name+(m.speed?' \u00b7 '+m.speed:'');sel.appendChild(o);});
+   (d.models||[]).forEach(function(m){var o=document.createElement('option');o.value=m.id;o.textContent=(m.vipOnly?'[VIP] ':'')+m.name+(m.speed?' \u00b7 '+m.speed:'')+(m.locked?' \ud83d\udd12':'');if(m.locked)o.dataset.locked='1';sel.appendChild(o);});
    if(want&&Array.prototype.some.call(sel.options,function(o){return o.value===want;}))sel.value=want;
+   var curOpt=sel.options[sel.selectedIndex];
+   if(curOpt&&curOpt.dataset.locked){for(var qi=0;qi<sel.options.length;qi++){if(!sel.options[qi].dataset.locked){sel.selectedIndex=qi;break;}}}
    updateQuota(d);
    setStatus(d.enabled===false?'off':'on');
    if(typeof isAdminUser!=='undefined'&&isAdminUser){
@@ -2182,9 +2246,6 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
    if(!ad.success)throw new Error(ad.message||'Gagal');
    state.adminSettings=ad.settings;state.adminLoaded=true;
    el('banggus-ai-enabled').checked=ad.settings.enabled!==false;
-   el('banggus-ai-limit').value=ad.settings.freeDailyLimit||20;
-   el('banggus-ai-cost').value=ad.settings.extensionCost||20;
-   el('banggus-ai-hours').value=ad.settings.extensionHours||24;
    el('banggus-free-level').value=ad.settings.freeLevel||'medium';
    el('banggus-vip-level').value=ad.settings.vipLevel||'high';
    renderAdminModels(ad.settings.models||[]);
@@ -2250,6 +2311,7 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   },
   close:function(){
    el('banggus-ai-panel').classList.remove('open');
+   stopCam();
    document.body.style.overflow='';
    setNavActive(false);
   },
@@ -2283,27 +2345,56 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
    state.file=f;showAttach();
   },
   removeFile:function(){state.file=null;showAttach();},
+  removeImage:function(){state.image=null;showImage();},
+  photoChanged:function(input){var f=input.files&&input.files[0];input.value='';setImage(f);},
+  async openCamera(){
+   if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia)){el('banggus-ai-cam-fallback').click();return;}
+   el('banggus-ai-cam').classList.add('open');
+   try{await startCam();}
+   catch(e){
+    stopCam();
+    if(e&&(e.name==='NotAllowedError'||e.name==='SecurityError'))toast('Izin kamera ditolak. Aktifkan izin kamera di browser, lalu coba lagi.');
+    else el('banggus-ai-cam-fallback').click();
+   }
+  },
+  async switchCamera(){
+   cam.facing=cam.facing==='environment'?'user':'environment';
+   try{await startCam();}catch(e){toast('Tidak bisa mengganti kamera.');}
+  },
+  closeCamera:function(){stopCam();},
+  takePhoto:function(){
+   var v=el('banggus-ai-video');
+   if(!v.videoWidth)return toast('Kamera belum siap, tunggu sebentar.');
+   var c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;
+   c.getContext('2d').drawImage(v,0,0);
+   c.toBlob(function(b){
+    stopCam();
+    if(!b)return toast('Gagal mengambil foto.');
+    setImage(new File([b],'kamera-'+Date.now()+'.jpg',{type:'image/jpeg'}));
+   },'image/jpeg',0.92);
+  },
   async send(){
    if(state.busy)return;
-   var input=el('banggus-ai-input'),message=input.value.trim(),file=state.file;
-   if(!message&&!file)return;
+   var input=el('banggus-ai-input'),message=input.value.trim(),file=state.file,image=state.image;
+   if(!message&&!file&&!image)return;
    state.busy=true;
-   var shown=message||('Lampiran: '+file.name);
-   addMsg('user',shown+(message&&file?'\n\ud83d\udcce '+file.name:''));
+   var shown=message||(file?('Lampiran: '+file.name):'\ud83d\udcf7 Foto');
+   addMsg('user',shown+(message&&file?'\n\ud83d\udcce '+file.name:''),{image:image?image.preview:null});
    input.value='';autoGrow();setBusy(true);typing(true);
    try{
     var payload={message:message,model:el('banggus-ai-model').value,history:state.history};
     if(file)payload.file=await fileToPayload(file);
+    if(image)payload.image={name:image.name,data:image.data};
     var d=await post('/api/banggus-ai/chat',payload);
     typing(false);
     addMsg('assistant',d.response,{file:d.file});
     var now=Date.now();
     state.msgs.push({role:'user',content:shown,t:now},{role:'assistant',content:d.response,t:now});
-    state.history.push({role:'user',content:message||'Periksa lampiran'},{role:'assistant',content:d.response});
+    state.history.push({role:'user',content:message||(image?'[Pengguna mengirim foto]':'Periksa lampiran')},{role:'assistant',content:d.response});
     state.history=state.history.slice(-12);
     saveChat();
     try{localStorage.setItem(modelKey(),el('banggus-ai-model').value);}catch(e){}
-    BanggusAI.removeFile();
+    BanggusAI.removeFile();BanggusAI.removeImage();
     await load();
    }catch(e){
     typing(false);addMsg('assistant',e.message||'Terjadi kesalahan.',{error:true});
@@ -2324,9 +2415,6 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
    try{
     var cur=Object.assign({},state.adminSettings||{});
     cur.enabled=el('banggus-ai-enabled').checked;
-    cur.freeDailyLimit=Number(el('banggus-ai-limit').value)||20;
-    cur.extensionCost=Number(el('banggus-ai-cost').value)||20;
-    cur.extensionHours=Number(el('banggus-ai-hours').value)||24;
     cur.freeLevel=el('banggus-free-level').value;cur.vipLevel=el('banggus-vip-level').value;
     cur.models=collectModels();
     if(!cur.models.length)throw new Error('Minimal harus ada satu model AI.');
@@ -2339,6 +2427,13 @@ const BANGGUS_AI_UI = String.raw`<section id="banggus-ai-panel" role="dialog" ar
   }
  };
 
+ el('banggus-ai-model').addEventListener('change',function(){
+  var o=this.options[this.selectedIndex];
+  if(o&&o.dataset.locked){
+   toast('Model [VIP] ini khusus user VIP. Beli VIP untuk memakainya.');
+   for(var i=0;i<this.options.length;i++){if(!this.options[i].dataset.locked){this.selectedIndex=i;break;}}
+  }
+ });
  var inp=el('banggus-ai-input');
  inp.addEventListener('input',autoGrow);
  inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();BanggusAI.send();}});
@@ -6556,6 +6651,7 @@ async function deepaiChat(prompt, options = {}) {
       form.append('model', model);
       form.append('session_uuid', sessionUuid);
       form.append('hacker_is_stinky', 'very_stinky');
+      if (options.image && options.image.buffer) form.append('image', new Blob([options.image.buffer], { type: options.image.type }), options.image.name || 'foto.jpg');
       const response = await fetch('https://api.deepai.org/hacking_is_a_serious_crime', {
         method: 'POST',
         headers: { 'api-key': generateApiKey(userAgent), 'User-Agent': userAgent, Origin: 'https://deepai.org', Referer: 'https://deepai.org/chat' },
@@ -6585,6 +6681,50 @@ async function banggusCallProvider(messages, modelName) {
   return result.response;
 }
 
+// Validasi foto dari user: hanya PNG/JPG, tipe ditentukan dari isi file (magic bytes), bukan dari klaim client.
+function banggusImage(img) {
+  if (!img || typeof img.data !== 'string') return null;
+  const raw = img.data.replace(/^data:[^,]+,/, '');
+  if (raw.length > 5 * 1024 * 1024) throw safeErr('Foto terlalu besar (maksimal sekitar 3 MB).');
+  const buf = Buffer.from(raw, 'base64');
+  let type = null;
+  if (buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) type = 'image/png';
+  else if (buf.length > 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) type = 'image/jpeg';
+  if (!type) throw safeErr('Format foto harus PNG atau JPG.');
+  return { data: buf.toString('base64'), type, buffer: buf, name: 'foto.' + (type === 'image/png' ? 'png' : 'jpg') };
+}
+// Provider pembaca gambar. Jika BANGGUS_VISION_URL + BANGGUS_VISION_API_KEY diisi (endpoint OpenAI-compatible
+// yang mendukung gambar), itu yang dipakai. Jika tidak, gambar dikirim lewat DeepAI (field "image").
+async function banggusCallVision(messages, modelName, image) {
+  const vUrl = String(process.env.BANGGUS_VISION_URL || '').trim();
+  const vKey = String(process.env.BANGGUS_VISION_API_KEY || '').trim();
+  if (vUrl && vKey) {
+    const dataUrl = 'data:' + image.type + ';base64,' + image.data;
+    const msgs = messages.map((m, i) => i === messages.length - 1
+      ? { role: 'user', content: [{ type: 'text', text: m.content }, { type: 'image_url', image_url: { url: dataUrl } }] }
+      : m);
+    let j = null, ok = false;
+    try {
+      const r = await fetch(vUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + vKey },
+        body: JSON.stringify({ model: process.env.BANGGUS_VISION_MODEL || modelName, messages: msgs }),
+        signal: AbortSignal.timeout(90000)
+      });
+      ok = r.ok;
+      const txt = await r.text();
+      try { j = JSON.parse(txt); } catch (e) { j = null; }
+      if (!ok) console.error('[BANGGUS AI] Vision HTTP ' + r.status + ': ' + txt.slice(0, 300));
+    } catch (e) { console.error('[BANGGUS AI] Vision gagal:', e && e.message); }
+    const out = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+    if (!ok || !out) throw safeErr('Layanan AI pembaca foto sedang bermasalah. Coba lagi nanti.');
+    return String(out);
+  }
+  const result = await deepaiChat('', { model: modelName || 'standard', chatStyle: 'chat', language: 'id', history: messages, image });
+  if (!result.response) throw safeErr('AI tidak memberikan jawaban.');
+  return result.response;
+}
+
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
   let currentServerStatus = await getServerStatusFromDb();
@@ -6602,7 +6742,7 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now(), day = new Date().toISOString().slice(0,10);
       const usage = user.aiUsageDay === day ? Number(user.aiUsageCount || 0) : 0;
       const vip = !!user.isAdmin || (!!user.isVipAccount && Number(userRequestStats(user).remainingRequests) > 0);
-      return banggusJson(res, 200, {success:true, enabled:cfg.enabled, models:cfg.models.filter(m => m.active && (!m.vipOnly || vip)).map(({providerModel,...m})=>m), vip, used:usage, limit:vip ? null : cfg.freeDailyLimit, extensionUntil:Number(user.aiExtensionUntil || 0), extensionCost:cfg.extensionCost});
+      return banggusJson(res, 200, {success:true, enabled:cfg.enabled, unlimited:true, vip, models:cfg.models.filter(m => m.active).map(({providerModel,...m})=>({...m, vipOnly:!!m.vipOnly, locked:!!m.vipOnly && !vip})), used:0, limit:null});
     }
     if (parsedUrl.pathname === '/api/banggus-ai/admin-settings' && req.method === 'GET') {
       const username = String(parsedUrl.searchParams.get('username') || '').toLowerCase();
@@ -6648,26 +6788,24 @@ const server = http.createServer(async (req, res) => {
       const vip = !!user.isAdmin || (!!user.isVipAccount && Number(userRequestStats(user).remainingRequests) > 0);
       const extensionActive = Number(user.aiExtensionUntil || 0) > now;
       const used = user.aiUsageDay === day ? Number(user.aiUsageCount || 0) : 0;
-      if (!vip && !extensionActive && used >= cfg.freeDailyLimit) return banggusJson(res, 429, {success:false,limit:true,message:'Limit AI harian habis. Gunakan tombol Perpanjang AI untuk menukar '+cfg.extensionCost+' request menjadi '+cfg.extensionHours+' jam akses.'});
+      // Banggus AI tanpa batas pesan untuk semua user (limit harian dihapus).
       const modelId = String(body.model || 'banggus-2.5');
-      const model = cfg.models.find(m => m.id === modelId && m.active && (!m.vipOnly || vip));
-      if (!model) return banggusJson(res, 403, {success:false,message:'Model tidak tersedia untuk akun ini.'});
+      const model = cfg.models.find(m => m.id === modelId && m.active);
+      if (!model) return banggusJson(res, 403, {success:false,message:'Model tidak tersedia.'});
+      if (model.vipOnly && !vip) return banggusJson(res, 403, {success:false,vipRequired:true,message:'Model VIP ini khusus user VIP. Beli VIP untuk memakainya, atau pilih model lain.'});
       const prompt = String(body.message || '').trim();
-      if (!prompt && !body.file) return banggusJson(res, 400, {success:false,message:'Tulis pesan atau lampirkan file terlebih dahulu.'});
+      if (!prompt && !body.file && !body.image) return banggusJson(res, 400, {success:false,message:'Tulis pesan, lampirkan file, atau kirim foto terlebih dahulu.'});
       if (prompt.length > 12000) return banggusJson(res, 400, {success:false,message:'Pesan terlalu panjang.'});
-      let attachment = null;
-      try { attachment = body.file ? banggusDataUrl(body.file) : null; } catch (fe) { return banggusJson(res, 400, {success:false,message:publicErr(fe,'Lampiran tidak valid.')}); }
-      if (attachment && attachment.type !== 'text/plain') return banggusJson(res, 400, {success:false,message:'Saat ini AI hanya bisa membaca file teks (.txt, .md, .json, dll). Gambar dan PDF belum didukung.'});
+      let attachment = null, image = null;
+      try { attachment = body.file ? banggusDataUrl(body.file) : null; image = body.image ? banggusImage(body.image) : null; } catch (fe) { return banggusJson(res, 400, {success:false,message:publicErr(fe,'Lampiran tidak valid.')}); }
+      if (attachment && attachment.type !== 'text/plain') return banggusJson(res, 400, {success:false,message:'Lampiran dokumen hanya mendukung file teks (.txt, .md, .json, dll). Untuk gambar gunakan tombol foto (PNG/JPG).'});
       const tierLevel = vip ? cfg.vipLevel : cfg.freeLevel; const levels = ['low','medium','high']; const effectiveLevel = levels[Math.min(levels.indexOf(tierLevel), levels.indexOf(model.level || 'medium'))] || 'medium'; const systemPrompt = 'Nama kamu Banggus, asisten AI Banggus. Jika ditanya siapa kamu, jawab: "Halo juga, saya asisten AI Banggus, ada yang bisa dibantu?" Selalu gunakan bahasa Indonesia kecuali diminta lain. '+banggusLevelGuide(effectiveLevel)+' Jangan mengaku telah membuat atau melampirkan file jika belum benar-benar tersedia.';
       const history = Array.isArray(body.history) ? body.history.slice(-12).filter(m=>['user','assistant'].includes(m.role)).map(m=>({role:m.role,content:String(m.content||'').slice(0,5000)})) : [];
-      let userContent = prompt || 'Tolong periksa lampiran ini.';
+      let userContent = prompt || (image ? 'Tolong jelaskan isi foto ini.' : 'Tolong periksa lampiran ini.');
       if (attachment) userContent += '\n\nLampiran ' + attachment.name + ' (maksimal 12.000 karakter pertama dibaca):\n' + attachment.buffer.toString('utf8').slice(0, 12000);
       let answer;
-      try { answer = await banggusCallProvider([{role:'system',content:systemPrompt},...history,{role:'user',content:userContent}],model.providerModel); }
+      try { const aiMessages = [{role:'system',content:systemPrompt},...history,{role:'user',content:userContent}]; answer = image ? await banggusCallVision(aiMessages,model.providerModel,image) : await banggusCallProvider(aiMessages,model.providerModel); }
       catch (pe) { return banggusJson(res, 502, {success:false,message:publicErr(pe,'Layanan AI sedang bermasalah. Coba lagi nanti.')}); }
-      if (!vip && !extensionActive) {
-        user.aiUsageDay = day; user.aiUsageCount = used + 1; await saveUserToDb(auth.username,user);
-      }
       // Jika user meminta file teks/dokumen, buat artefak nyata yang bisa diunduh.
       let generatedFile = null;
       if (/\b(buatkan|buat|jadikan|kirimkan|berikan)\b/i.test(prompt) && /\b(file|dokumen|\.txt|\.md)\b/i.test(prompt)) {
@@ -6677,7 +6815,7 @@ const server = http.createServer(async (req, res) => {
         fs.writeFileSync(filePath,answer,{mode:0o600});
         generatedFile = {name:filename,url:'/api/banggus-ai/download/'+token};
       }
-      return banggusJson(res,200,{success:true,creator:'Banggus',model:model.name,response:answer,file:generatedFile,used:vip?null:(extensionActive?used:used+1),limit:vip?null:cfg.freeDailyLimit});
+      return banggusJson(res,200,{success:true,creator:'Banggus',model:model.name,response:answer,file:generatedFile,used:null,limit:null,unlimited:true});
     }
     const aiDownloadMatch = /^\/api\/banggus-ai\/download\/([a-f0-9]{36})$/.exec(parsedUrl.pathname);
     if (aiDownloadMatch && (req.method === 'GET' || req.method === 'HEAD')) {
