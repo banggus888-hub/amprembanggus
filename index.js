@@ -86,8 +86,11 @@ const CHANNEL_VOTE_URL = process.env.CHANNEL_VOTE_URL || 'https://demontools-jer
 const CHANNEL_VOTE_ORIGIN = process.env.CHANNEL_VOTE_ORIGIN || 'https://demon-tools.web.app';
 const CHANNEL_VOTE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 const CHANNEL_VOTE_MAX = 10;            // batas maksimal vote per proses (1 vote = 1 request, 10 request = 1 poin limit)
-const CHANNEL_VOTE_TIMEOUT = 45000;
+const CHANNEL_VOTE_TIMEOUT = 60000;     // layanan vote melakukan otomasi WhatsApp, beri waktu lebih panjang agar tidak dianggap gagal saat sebenarnya terkirim
 const CHANNEL_VOTE_DELAY_MS = 700;      // jeda antar vote agar tidak mengirim request beruntun sekaligus
+// Khusus fitur Vote Saluran: limit request TETAP berkurang baik request gagal maupun berhasil (tidak dikembalikan/refund).
+// Fitur lain tetap mengembalikan limit bila gagal; perubahan ini hanya berlaku di endpoint /api/channel-vote.
+const CHANNEL_VOTE_REFUND_ON_FAIL = false;
 
 const FEATURE_ACCESS_DEFAULTS = {
   generator: { enabled: true, vipOnly: false },
@@ -286,50 +289,80 @@ async function requestLeofameInstagramLikes(postUrl, quantity, speed) {
 }
 
 // ====== VOTE SALURAN: kirim satu vote ke polling saluran ======
-// Mengirim POST JSON { url, number } ke layanan vote dengan header yang sama seperti script vote bawaan.
+// Mengirim POST form-urlencoded (url, number) ke layanan vote, format yang sama persis
+// dengan klien resmi demon-tools.web.app agar tidak salah dibaca oleh layanan.
 async function postOneChannelVote(channelUrl, optionNumber) {
-  const payload = JSON.stringify({ url: channelUrl, number: optionNumber });
-  const resp = await httpRequestBuffer(CHANNEL_VOTE_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'Origin': CHANNEL_VOTE_ORIGIN,
-      'Referer': CHANNEL_VOTE_ORIGIN + '/',
-      'User-Agent': CHANNEL_VOTE_UA,
-      'Content-Length': String(Buffer.byteLength(payload))
-    },
-    body: payload,
-    timeout: CHANNEL_VOTE_TIMEOUT
-  });
-  let data = null;
-  try { data = resp.body.toString('utf8') ? JSON.parse(resp.body.toString('utf8')) : {}; } catch (e) { data = null; }
-  if (resp.status < 200 || resp.status >= 300 || (data && data.status === false)) {
-    const msg = (data && (data.error || data.message)) ? (data.error || data.message) : ('HTTP ' + resp.status);
-    throw safeErr(msg || 'Layanan vote saluran menolak permintaan.');
+  const form = new URLSearchParams({ url: String(channelUrl), number: String(optionNumber) });
+  const payload = form.toString();
+  let resp;
+  try {
+    resp = await httpRequestBuffer(CHANNEL_VOTE_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'Accept': 'application/json, text/plain, */*',
+        'Origin': CHANNEL_VOTE_ORIGIN,
+        'Referer': CHANNEL_VOTE_ORIGIN + '/',
+        'User-Agent': CHANNEL_VOTE_UA,
+        'Content-Length': String(Buffer.byteLength(payload))
+      },
+      body: payload,
+      timeout: CHANNEL_VOTE_TIMEOUT
+    }, 3);
+  } catch (netErr) {
+    // Timeout / putus koneksi: request bisa saja sudah sampai ke layanan dan vote tetap terkirim,
+    // jadi ditandai "tidak terkonfirmasi" dan tidak dihitung sebagai penolakan tegas.
+    const err = safeErr('Layanan vote saluran tidak merespons (timeout/koneksi). Vote tidak terkonfirmasi.');
+    err.unconfirmed = true;
+    err.httpStatus = 0;
+    console.error('[CHANNEL VOTE] error jaringan/timeout:', netErr && netErr.message);
+    throw err;
   }
-  return data || {};
+  const rawText = (resp.body ? resp.body.toString('utf8') : '').replace(/^\uFEFF/, '').trim();
+  let data = null;
+  if (rawText) {
+    try { data = JSON.parse(rawText); } catch (e) { data = null; }
+  }
+  // Penanda gagal eksplisit dari layanan. Body 2xx tanpa penanda false dianggap terkirim.
+  const negativeFlag = data && typeof data === 'object' && (
+    data.status === false || data.success === false || data.ok === false ||
+    data.verified === false || data.valid === false
+  );
+  if (resp.status >= 200 && resp.status < 300 && !negativeFlag) {
+    return { data: data || {}, status: resp.status, raw: rawText };
+  }
+  // Gagal: ambil pesan aman dari body JSON layanan; body non-JSON (mis. halaman error Cloudflare)
+  // jangan ditampilkan mentah ke user, cukup dicatat di log server.
+  const bodyMsg = data && typeof data === 'object' ? (data.error || data.message || data.detail) : null;
+  if (!bodyMsg) console.error('[CHANNEL VOTE] respons tidak dikenal:', resp.status, rawText.slice(0, 300));
+  const msg = bodyMsg || ('Layanan vote saluran merespons HTTP ' + resp.status + ' (vote tidak terkonfirmasi).');
+  const err = safeErr(msg);
+  err.httpStatus = resp.status;
+  err.unconfirmed = resp.status >= 500 || /timeout|ECONNRESET|ETIMEDOUT|52[0-9]|502|503|504/i.test(rawText);
+  throw err;
 }
 
 // Kirim vote sebanyak `count` (maks CHANNEL_VOTE_MAX) secara berurutan dengan jeda anti-spam.
 // 1 proses memakai 1 poin limit request (10 request) dari sistem limit yang sama dengan fitur lain.
+// Catatan: fungsi ini TIDAK melempar error lagi — hasil dikembalikan apa adanya (sukses/sebagian/gagal)
+// agar limit request Vote Saluran tetap dipakai dan riwayat tetap tersimpan untuk semua kondisi.
 async function sendChannelVotes(channelUrl, optionNumber, count) {
   const requested = Math.min(CHANNEL_VOTE_MAX, Math.max(1, Number.isInteger(count) ? count : 1));
-  const result = { requested, successCount: 0, failedCount: 0, errors: [] };
+  const result = { requested, successCount: 0, failedCount: 0, unconfirmedCount: 0, allFailed: false, errors: [] };
   for (let i = 1; i <= requested; i++) {
     try {
       await postOneChannelVote(channelUrl, optionNumber);
       result.successCount++;
     } catch (e) {
       result.failedCount++;
-      if (result.errors.length < 5) result.errors.push('Vote ke-' + i + ': ' + (e && e.message ? e.message : 'gagal'));
-      console.error('[CHANNEL VOTE] vote ke-' + i + ' gagal:', e && e.message);
+      if (e && e.unconfirmed) result.unconfirmedCount++;
+      const label = e && e.unconfirmed ? 'tidak terkonfirmasi' : 'gagal';
+      if (result.errors.length < 5) result.errors.push('Vote ke-' + i + ' (' + label + '): ' + (e && e.message ? e.message : 'gagal'));
+      console.error('[CHANNEL VOTE] vote ke-' + i + ' ' + label + ':', e && (e.message || e.code || e.httpStatus));
     }
     if (i < requested) await new Promise(resolve => setTimeout(resolve, CHANNEL_VOTE_DELAY_MS));
   }
-  if (result.successCount === 0) {
-    throw safeErr('Semua ' + requested + ' vote gagal terkirim. Layanan vote saluran sedang bermasalah.');
-  }
+  result.allFailed = result.successCount === 0;
   return result;
 }
 
@@ -1078,7 +1111,18 @@ function httpRequestBuffer(urlStr, options, redirectsLeft) {
       if ([301, 302, 303, 307, 308].includes(resp.statusCode) && resp.headers.location && redirectsLeft > 0) {
         resp.resume();
         const next = new URL(resp.headers.location, urlStr).toString();
-        return resolve(httpRequestBuffer(next, { method: 'GET', headers: {}, timeout: options.timeout }, redirectsLeft - 1));
+        // 307/308 wajib mempertahankan method + body (POST tetap POST);
+        // 301/302/303 dikonversi ke GET seperti perilaku browser umum.
+        const keepMethod = resp.statusCode === 307 || resp.statusCode === 308;
+        const nextHeaders = Object.assign({}, options.headers || {});
+        delete nextHeaders['Content-Length'];
+        if (!keepMethod) delete nextHeaders['Content-Type'];
+        return resolve(httpRequestBuffer(next, {
+          method: keepMethod ? (options.method || 'POST') : 'GET',
+          headers: nextHeaders,
+          body: keepMethod ? options.body : undefined,
+          timeout: options.timeout
+        }, redirectsLeft - 1));
       }
       const chunks = [];
       let total = 0;
@@ -3419,12 +3463,12 @@ const htmlTemplate = `<!DOCTYPE html>
         <div class="section-head" style="margin:0;">Vote Saluran</div>
         <div id="cv-access-text" style="font-size:10.5px;color:var(--text-2);margin-top:3px;">Memuat akses...</div>
         <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);font-size:11px;color:var(--text-1);">
-          Kirim suara ke polling saluran WhatsApp. Satu proses memakai <b>10 request</b> dari limit request akun (sistem limit yang sama), dengan maksimal <b>10 vote</b> per proses.
+          Kirim suara ke polling saluran WhatsApp. Satu proses memakai <b>10 request</b> dari limit request akun (sistem limit yang sama), dengan maksimal <b>10 vote</b> per proses.<br><b style="color:var(--warn);">Khusus fitur ini: limit request tetap berkurang baik vote berhasil maupun gagal/tidak terkonfirmasi (tidak dikembalikan).</b>
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
           <div><label class="field-label">URL Postingan Polling Saluran *</label><input type="url" id="cv-url" class="inp" placeholder="https://whatsapp.com/channel/..." autocomplete="url"></div>
           <div><label class="field-label">Nomor Opsi Vote *</label><input type="number" id="cv-number" class="inp" value="1" min="1" max="9" inputmode="numeric"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Nomor urut opsi pada polling (1 = opsi pertama).</div></div>
-          <div><label class="field-label">Jumlah Vote (maks 10)</label><input type="number" id="cv-count" class="inp" value="10" min="1" max="10" inputmode="numeric"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Maksimal 10 vote per proses. 1 vote = 1 request.</div></div>
+          <div><label class="field-label">Jumlah Vote (maks 10)</label><input type="number" id="cv-count" class="inp" value="10" min="1" max="10" inputmode="numeric"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Maksimal 10 vote per proses. 1 vote = 1 request. Limit tetap terpakai meski sebagian vote gagal.</div></div>
           <button id="btn-channel-vote" onclick="handleChannelVote()" class="btn" style="background:linear-gradient(135deg,#3b82f6,#0ea5e9);color:white;">Kirim Vote Saluran</button>
         </div>
         <div id="cv-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Mengirim vote saluran...</div>
@@ -4174,20 +4218,31 @@ async function handleChannelVote() {
   const loading = document.getElementById('cv-loading');
   const result = document.getElementById('cv-result');
   btn.disabled = true; loading.classList.remove('hide'); result.classList.add('hide');
+  let data = null;
   try {
     const res = await fetch('/api/channel-vote', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') || '', url: url, number: number, count: count })
     });
-    const data = await res.json();
-    if (!data.success) throw new Error(data.message || 'Vote Saluran gagal diproses');
+    data = await res.json();
+  } catch (e) {
+    data = { success:false, message:'Tidak dapat terhubung ke server Vote Saluran. Coba lagi beberapa saat.' };
+  }
+  if (data.success) {
     let extra = '';
     if (data.data) extra = '<div style="font-size:10.5px;color:var(--text-2);margin-top:6px;">' + data.data.successCount + '/' + data.data.requested + ' vote terkirim · opsi #' + escapeHtml(String(data.data.option)) + '</div>';
     result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">' + escapeHtml(data.message || 'Vote Saluran berhasil diproses.') + extra + '</div>';
     result.classList.remove('hide');
     if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
     showToast('Vote Saluran berhasil diproses!', 'success');
-  } catch (e) { showToast(e.message || 'Vote Saluran gagal', 'error'); }
+  } else {
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    let extra = '';
+    if (data.data) extra = '<div style="font-size:10.5px;color:var(--text-2);margin-top:6px;">' + data.data.successCount + '/' + data.data.requested + ' vote terkirim · opsi #' + escapeHtml(String(data.data.option)) + '</div>';
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(248,113,113,.3);border-radius:8px;background:var(--err-soft);font-size:12px;word-break:break-word;">' + escapeHtml(data.message || 'Vote Saluran gagal diproses.') + extra + '</div>';
+    result.classList.remove('hide');
+    showToast(data.message || 'Vote Saluran gagal', 'error', 4500);
+  }
   finally { loading.classList.add('hide'); btn.disabled = false; loadChannelVoteAccess(); }
 }
 
@@ -7424,40 +7479,60 @@ const server = http.createServer(async (req, res) => {
       let quota;
       try { quota = await consumeFeatureQuota(requester, 'channelVote'); }
       catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
-      try {
-        const result = await sendChannelVotes(channelUrl, optionNumber, count);
-        try {
-          const oid = generateOrderId('CV');
-          await saveOrderToDb(oid, {
-            orderId: oid, username: requester, type: 'channel-vote',
-            detail: 'Vote Saluran • ' + result.successCount + '/' + result.requested + ' vote • opsi #' + optionNumber + ' • ' + channelUrl,
-            result: result.failedCount === 0
-              ? result.successCount + ' vote berhasil terkirim ke opsi #' + optionNumber
-              : 'Sebagian terkirim: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal',
-            timestamp: Date.now(), quotaEntry: quota.quotaEntry
-          });
-        } catch (e) { console.error('[CHANNEL VOTE] Gagal menyimpan riwayat:', e.message); }
+      // Khusus Vote Saluran: limit request TETAP dipakai (tidak pernah dikembalikan/refund),
+      // baik seluruh vote berhasil, sebagian gagal, maupun seluruhnya gagal.
+      const buildQuotaInfo = async () => {
         const u = await getUserFromDb(requester);
         const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
         const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
-        return jsonResponse(res, 200, {
-          success:true,
-          message: result.failedCount === 0
-            ? 'Vote Saluran berhasil: ' + result.successCount + 'x suara terkirim untuk opsi #' + optionNumber + '.'
-            : 'Vote Saluran terkirim sebagian: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal.',
-          data:{ requested: result.requested, successCount: result.successCount, failedCount: result.failedCount, option: optionNumber },
-          quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) }
-        });
+        return { usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) };
+      };
+      let result;
+      try {
+        result = await sendChannelVotes(channelUrl, optionNumber, count);
       } catch (apiErr) {
-        let refilled = false;
-        try { refilled = await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
+        // Cadangan jika terjadi error tak terduga (mis. DB). Sesuai CHANNEL_VOTE_REFUND_ON_FAIL,
+        // fitur ini tidak pernah mengembalikan limit; ubah flag di atas bila perilaku ini perlu diganti.
+        if (CHANNEL_VOTE_REFUND_ON_FAIL) {
+          try { await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
+        }
+        const quotaInfo = await buildQuotaInfo().catch(() => null);
         return jsonResponse(res, 502, {
-          success:false, refilled,
-          message: refilled
-            ? 'Vote Saluran gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.'
-            : 'Vote Saluran gagal: ' + publicErr(apiErr)
+          success:false, refilled:false, quotaInfo,
+          message:'Vote Saluran gagal: ' + publicErr(apiErr) + '. Limit Request tetap terpakai (tidak dikembalikan untuk fitur Vote Saluran).'
         });
       }
+      try {
+        const oid = generateOrderId('CV');
+        await saveOrderToDb(oid, {
+          orderId: oid, username: requester, type: 'channel-vote',
+          detail: 'Vote Saluran • ' + result.successCount + '/' + result.requested + ' vote • opsi #' + optionNumber + ' • ' + channelUrl,
+          result: result.allFailed
+            ? 'Gagal terkirim: ' + result.failedCount + ' vote gagal/tidak terkonfirmasi. Limit tetap terpakai.'
+            : result.failedCount === 0
+              ? result.successCount + ' vote berhasil terkirim ke opsi #' + optionNumber
+              : 'Sebagian terkirim: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal',
+          timestamp: Date.now(), quotaEntry: quota.quotaEntry
+        });
+      } catch (e) { console.error('[CHANNEL VOTE] Gagal menyimpan riwayat:', e.message); }
+      const quotaInfo = await buildQuotaInfo();
+      const payloadData = { requested: result.requested, successCount: result.successCount, failedCount: result.failedCount, unconfirmedCount: result.unconfirmedCount, allFailed: result.allFailed, option: optionNumber };
+      if (result.allFailed) {
+        const detail = result.errors.length ? ' ' + result.errors[0] : '';
+        return jsonResponse(res, 200, {
+          success:false, refilled:false, quotaInfo,
+          data: payloadData,
+          message:'Vote Saluran gagal: 0/' + result.requested + ' suara terkirim untuk opsi #' + optionNumber + '.' + detail + ' Limit Request tetap terpakai (tidak dikembalikan untuk fitur Vote Saluran).'
+        });
+      }
+      return jsonResponse(res, 200, {
+        success:true,
+        message: result.failedCount === 0
+          ? 'Vote Saluran berhasil: ' + result.successCount + 'x suara terkirim untuk opsi #' + optionNumber + '. Limit Request tetap terpakai.'
+          : 'Vote Saluran terkirim sebagian: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal/tidak terkonfirmasi. Limit Request tetap terpakai.',
+        data: payloadData,
+        quotaInfo
+      });
 
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
       const username = parsedUrl.searchParams.get('username');
@@ -8420,7 +8495,7 @@ server.listen(PORT, () => {
   console.log('║  Alight Motion Premium                                       ║');
   console.log('║  HD Foto Generator (Sebelum/Sesudah)                         ║');
   console.log('║  CapCut Pro + kontrol akses VIP                              ║');
-  console.log('║  Vote Saluran (maks 10 vote / proses, limit request sama)    ║');
+  console.log('║  Vote Saluran (maks 10 vote/proses; limit tetap terpakai)    ║');
   console.log('║  VIP Shop & Transaksi                                        ║');
   console.log('║  Bayar QR Otomatis + Aktivasi VIP Otomatis                   ║');
   console.log('║  Chat Global & Orderan                                       ║');
