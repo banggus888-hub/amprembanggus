@@ -80,12 +80,22 @@ const INSTAGRAM_LIKES_BASE = 'https://leofame.com';
 const INSTAGRAM_LIKES_PAGE = INSTAGRAM_LIKES_BASE + '/free-instagram-likes';
 const INSTAGRAM_LIKES_TIMEOUT = 120000;
 
+// ====== VOTE SALURAN (POLLING SALURAN WHATSAPP) ======
+// Endpoint layanan vote. Bisa diganti lewat environment variable CHANNEL_VOTE_URL.
+const CHANNEL_VOTE_URL = process.env.CHANNEL_VOTE_URL || 'https://demontools-jere.deniponjong.workers.dev/api/whatsapp/votech';
+const CHANNEL_VOTE_ORIGIN = process.env.CHANNEL_VOTE_ORIGIN || 'https://demon-tools.web.app';
+const CHANNEL_VOTE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+const CHANNEL_VOTE_MAX = 10;            // batas maksimal vote per proses (1 vote = 1 request, 10 request = 1 poin limit)
+const CHANNEL_VOTE_TIMEOUT = 45000;
+const CHANNEL_VOTE_DELAY_MS = 700;      // jeda antar vote agar tidak mengirim request beruntun sekaligus
+
 const FEATURE_ACCESS_DEFAULTS = {
   generator: { enabled: true, vipOnly: false },
   hdfoto: { enabled: true, vipOnly: false },
   hdvideo: { enabled: true, vipOnly: false },
   capcutPro: { enabled: true, vipOnly: false },
   instagramLikes: { enabled: true, vipOnly: false },
+  channelVote: { enabled: true, vipOnly: false },
   orders: { enabled: true, vipOnly: false },
   vipshop: { enabled: true, vipOnly: false },
   chat: { enabled: true, vipOnly: false },
@@ -95,7 +105,7 @@ const FEATURE_ACCESS_DEFAULTS = {
   contact: { enabled: true, vipOnly: false }
 };
 // Fitur yang dapat dikontrol admin melalui panel akses fitur.
-const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'instagramLikes'];
+const ADMIN_CONTROLLABLE_FEATURES = ['generator', 'hdfoto', 'hdvideo', 'capcutPro', 'instagramLikes', 'channelVote'];
 function resolveFeatureId(id) {
   const s = String(id || '').toLowerCase();
   return ADMIN_CONTROLLABLE_FEATURES.find(f => f.toLowerCase() === s) || null;
@@ -273,6 +283,54 @@ async function requestLeofameInstagramLikes(postUrl, quantity, speed) {
     throw safeErr('Layanan Instagram Likes gagal memproses permintaan. Coba lagi nanti.');
   }
   return data;
+}
+
+// ====== VOTE SALURAN: kirim satu vote ke polling saluran ======
+// Mengirim POST JSON { url, number } ke layanan vote dengan header yang sama seperti script vote bawaan.
+async function postOneChannelVote(channelUrl, optionNumber) {
+  const payload = JSON.stringify({ url: channelUrl, number: optionNumber });
+  const resp = await httpRequestBuffer(CHANNEL_VOTE_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'Origin': CHANNEL_VOTE_ORIGIN,
+      'Referer': CHANNEL_VOTE_ORIGIN + '/',
+      'User-Agent': CHANNEL_VOTE_UA,
+      'Content-Length': String(Buffer.byteLength(payload))
+    },
+    body: payload,
+    timeout: CHANNEL_VOTE_TIMEOUT
+  });
+  let data = null;
+  try { data = resp.body.toString('utf8') ? JSON.parse(resp.body.toString('utf8')) : {}; } catch (e) { data = null; }
+  if (resp.status < 200 || resp.status >= 300 || (data && data.status === false)) {
+    const msg = (data && (data.error || data.message)) ? (data.error || data.message) : ('HTTP ' + resp.status);
+    throw safeErr(msg || 'Layanan vote saluran menolak permintaan.');
+  }
+  return data || {};
+}
+
+// Kirim vote sebanyak `count` (maks CHANNEL_VOTE_MAX) secara berurutan dengan jeda anti-spam.
+// 1 proses memakai 1 poin limit request (10 request) dari sistem limit yang sama dengan fitur lain.
+async function sendChannelVotes(channelUrl, optionNumber, count) {
+  const requested = Math.min(CHANNEL_VOTE_MAX, Math.max(1, Number.isInteger(count) ? count : 1));
+  const result = { requested, successCount: 0, failedCount: 0, errors: [] };
+  for (let i = 1; i <= requested; i++) {
+    try {
+      await postOneChannelVote(channelUrl, optionNumber);
+      result.successCount++;
+    } catch (e) {
+      result.failedCount++;
+      if (result.errors.length < 5) result.errors.push('Vote ke-' + i + ': ' + (e && e.message ? e.message : 'gagal'));
+      console.error('[CHANNEL VOTE] vote ke-' + i + ' gagal:', e && e.message);
+    }
+    if (i < requested) await new Promise(resolve => setTimeout(resolve, CHANNEL_VOTE_DELAY_MS));
+  }
+  if (result.successCount === 0) {
+    throw safeErr('Semua ' + requested + ' vote gagal terkirim. Layanan vote saluran sedang bermasalah.');
+  }
+  return result;
 }
 
 // ====== KONFIGURASI CHAT GLOBAL ======
@@ -1697,6 +1755,8 @@ const FEATURE_ROUTES = [
     api: ['/api/capcut-pro'] },
   { id: 'instagramLikes', name: 'Instagram Likes', path: '/instagram-likes', aliases: ['/ig-likes', '/instagramlikes'],
     api: ['/api/instagram-likes'] },
+  { id: 'channelVote', name: 'Vote Saluran', path: '/vote-saluran', aliases: ['/vote-channel', '/votesaluran'],
+    api: ['/api/channel-vote'] },
   { id: 'orders', name: 'Orderan Saya', path: '/orderan', aliases: ['/orders', '/order'],
     api: ['/api/orders/my'] },
   { id: 'vipshop', name: 'Beli VIP', path: '/beli-vip', aliases: ['/vip', '/vipshop', '/vip-shop'],
@@ -2848,6 +2908,7 @@ const htmlTemplate = `<!DOCTYPE html>
     <button onclick="switchView('hdvideo')" data-nav="hdvideo" class="nav-link hd-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 8 17 12 22 16 22 8"/></svg>HD Video<span class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">NEW</span></button>
     <button onclick="switchView('capcutpro')" data-nav="capcutpro" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5l4 14M12 5l4 14"/></svg>CapCut Pro<span id="capcut-nav-badge" class="badge badge-ok" style="margin-left:auto; font-size:9px; padding:1px 6px;">PRO</span></button>
     <button onclick="switchView('instagramLikes')" data-nav="instagramLikes" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1"/></svg>Instagram Likes<span class="badge badge-info" style="margin-left:auto;font-size:9px;padding:1px 6px;">NEW</span></button>
+    <button onclick="switchView('channelVote')" data-nav="channelVote" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="6" y1="20" x2="6" y2="12"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="18" y1="20" x2="18" y2="16"/><line x1="2" y1="20" x2="22" y2="20"/></svg>Vote Saluran<span class="badge badge-info" style="margin-left:auto;font-size:9px;padding:1px 6px;">NEW</span></button>
     <button onclick="BanggusAI.open()" data-nav="banggusai" class="nav-link"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/><path d="M7.5 7.5l2 2m5 5 2 2m0-9-2 2m-5 5-2 2"/><circle cx="12" cy="12" r="4"/></svg>AI Banggus<span class="badge badge-info" style="margin-left:auto;font-size:9px;padding:1px 6px;">AI</span></button>
     <button onclick="switchView('orders')" data-nav="orders" class="nav-link orders-nav"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>Orderan Saya</button>
     <div class="nav-section-label">Akun</div>
@@ -3350,6 +3411,24 @@ const htmlTemplate = `<!DOCTYPE html>
         </div>
         <div id="ig-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Memproses Instagram Likes...</div>
         <div id="ig-result" class="hide" style="margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <div id="section-channelVote" class="hide" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="card" style="padding:14px;border-color:rgba(59,130,246,.35);">
+        <div class="section-head" style="margin:0;">Vote Saluran</div>
+        <div id="cv-access-text" style="font-size:10.5px;color:var(--text-2);margin-top:3px;">Memuat akses...</div>
+        <div style="margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);font-size:11px;color:var(--text-1);">
+          Kirim suara ke polling saluran WhatsApp. Satu proses memakai <b>10 request</b> dari limit request akun (sistem limit yang sama), dengan maksimal <b>10 vote</b> per proses.
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+          <div><label class="field-label">URL Postingan Polling Saluran *</label><input type="url" id="cv-url" class="inp" placeholder="https://whatsapp.com/channel/..." autocomplete="url"></div>
+          <div><label class="field-label">Nomor Opsi Vote *</label><input type="number" id="cv-number" class="inp" value="1" min="1" max="9" inputmode="numeric"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Nomor urut opsi pada polling (1 = opsi pertama).</div></div>
+          <div><label class="field-label">Jumlah Vote (maks 10)</label><input type="number" id="cv-count" class="inp" value="10" min="1" max="10" inputmode="numeric"><div style="font-size:9.5px;color:var(--text-2);margin-top:3px;">Maksimal 10 vote per proses. 1 vote = 1 request.</div></div>
+          <button id="btn-channel-vote" onclick="handleChannelVote()" class="btn" style="background:linear-gradient(135deg,#3b82f6,#0ea5e9);color:white;">Kirim Vote Saluran</button>
+        </div>
+        <div id="cv-loading" class="hide" style="font-size:11px;color:var(--text-2);text-align:center;padding:10px;">Mengirim vote saluran...</div>
+        <div id="cv-result" class="hide" style="margin-top:10px;"></div>
       </div>
     </div>
 
@@ -3948,13 +4027,14 @@ function switchView(viewName) {
   document.body.classList.toggle('chat-wide', viewName === 'chat');
   document.querySelectorAll('[data-nav]').forEach(el => { el.classList.toggle('active', el.dataset.nav === viewName); });
   { const dr = document.getElementById('nav-drawer'); if (dr && dr.classList.contains('open')) toggleMenu(); }
-  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-capcutpro','section-instagramLikes'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
+  ['terminal-view','section-profile','section-announcement','section-chat','section-admin','section-request','section-vipshop','section-hdfoto','section-hdvideo','section-orders','section-contact','section-analytics','section-capcutpro','section-instagramLikes','section-channelVote'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.add('hide'); });
   if (viewName === 'generator') document.getElementById('terminal-view').classList.remove('hide');
   else if (viewName === 'orders') { document.getElementById('section-orders').classList.remove('hide'); loadMyOrders(); }
   else if (viewName === 'hdfoto') { document.getElementById('section-hdfoto').classList.remove('hide'); updateHdQuotaDisplay(); }
   else if (viewName === 'hdvideo') { document.getElementById('section-hdvideo').classList.remove('hide'); updateHvQuotaDisplay(); loadHvAccess(); }
   else if (viewName === 'capcutpro') { document.getElementById('section-capcutpro').classList.remove('hide'); loadCapcutAccess(); }
   else if (viewName === 'instagramLikes') { document.getElementById('section-instagramLikes').classList.remove('hide'); loadInstagramLikesAccess(); }
+  else if (viewName === 'channelVote') { document.getElementById('section-channelVote').classList.remove('hide'); loadChannelVoteAccess(); }
   else if (viewName === 'vipshop') {
     document.getElementById('section-vipshop').classList.remove('hide');
     loadVipShopItems(); loadUserTransactions();
@@ -4060,11 +4140,62 @@ async function handleInstagramLikes() {
   finally { loading.classList.add('hide'); btn.disabled = false; loadInstagramLikesAccess(); }
 }
 
+// ====== VOTE SALURAN ======
+async function loadChannelVoteAccess() {
+  const textEl = document.getElementById('cv-access-text');
+  const btn = document.getElementById('btn-channel-vote');
+  if (!textEl || !btn || !loggedInUsername) return;
+  try {
+    const res = await fetch('/api/feature-access?feature=channelVote&username=' + encodeURIComponent(loggedInUsername));
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Gagal memuat akses');
+    textEl.innerText = data.vipOnly ? 'Khusus VIP' : 'Tersedia untuk user';
+    if (!data.enabled && !isAdminUser) { refreshFeatureVisibility(); return; }
+    if (data.vipOnly && !data.isVip && !isAdminUser) {
+      btn.disabled = true; btn.innerText = 'Khusus VIP';
+    } else {
+      btn.disabled = false; btn.innerText = 'Kirim Vote Saluran';
+    }
+  } catch (e) { textEl.innerText = 'Gagal memuat akses fitur'; }
+}
+
+async function handleChannelVote() {
+  if (!loggedInUsername) return showToast('Harus login!', 'error');
+  const url = String(document.getElementById('cv-url').value || '').trim();
+  const number = String(document.getElementById('cv-number').value || '').trim();
+  const count = Number(document.getElementById('cv-count').value || 10);
+  if (!/^https?:\\/\\/\\S+$/i.test(url))
+    return showToast('Masukkan URL postingan polling saluran yang valid (http/https).', 'error');
+  if (!/^\\d+$/.test(number) || Number(number) < 1)
+    return showToast('Nomor opsi vote harus angka mulai dari 1.', 'error');
+  if (!Number.isInteger(count) || count < 1 || count > 10)
+    return showToast('Jumlah vote harus antara 1 sampai 10.', 'error');
+  const btn = document.getElementById('btn-channel-vote');
+  const loading = document.getElementById('cv-loading');
+  const result = document.getElementById('cv-result');
+  btn.disabled = true; loading.classList.remove('hide'); result.classList.add('hide');
+  try {
+    const res = await fetch('/api/channel-vote', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: loggedInUsername, token: localStorage.getItem('authToken') || '', url: url, number: number, count: count })
+    });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.message || 'Vote Saluran gagal diproses');
+    let extra = '';
+    if (data.data) extra = '<div style="font-size:10.5px;color:var(--text-2);margin-top:6px;">' + data.data.successCount + '/' + data.data.requested + ' vote terkirim · opsi #' + escapeHtml(String(data.data.option)) + '</div>';
+    result.innerHTML = '<div style="padding:10px;border:1px solid rgba(34,197,94,.3);border-radius:8px;background:var(--ok-soft);font-size:12px;word-break:break-word;">' + escapeHtml(data.message || 'Vote Saluran berhasil diproses.') + extra + '</div>';
+    result.classList.remove('hide');
+    if (data.quotaInfo) updateQuotaDisplay(data.quotaInfo);
+    showToast('Vote Saluran berhasil diproses!', 'success');
+  } catch (e) { showToast(e.message || 'Vote Saluran gagal', 'error'); }
+  finally { loading.classList.add('hide'); btn.disabled = false; loadChannelVoteAccess(); }
+}
+
 // ====== VISIBILITAS FITUR OTOMATIS ======
 // Fitur yang dinonaktifkan admin langsung hilang (menu + halaman) tanpa pesan "fitur dinonaktifkan".
-const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', hdvideo:'hdvideo', capcutpro:'capcutPro', instagramLikes:'instagramLikes' };
-const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'instagramLikes'];
-const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', hdvideo:'section-hdvideo', capcutpro:'section-capcutpro', instagramLikes:'section-instagramLikes' };
+const VIEW_FEATURE_ID = { generator:'generator', hdfoto:'hdfoto', hdvideo:'hdvideo', capcutpro:'capcutPro', instagramLikes:'instagramLikes', channelVote:'channelVote' };
+const FEATURE_VIEW_ORDER = ['generator', 'hdfoto', 'hdvideo', 'capcutpro', 'instagramLikes', 'channelVote'];
+const FEATURE_SECTION_IDS = { generator:'terminal-view', hdfoto:'section-hdfoto', hdvideo:'section-hdvideo', capcutpro:'section-capcutpro', instagramLikes:'section-instagramLikes', channelVote:'section-channelVote' };
 let featureAccessMap = null;
 let featureVisibilityTimer = null;
 
@@ -4119,8 +4250,8 @@ async function loadAdminFeatureAccess() {
     const res = await fetch('/api/admin/feature-access?username=' + encodeURIComponent(loggedInUsername) + '&token=' + encodeURIComponent(localStorage.getItem('authToken') || ''));
     const data = await res.json();
     if (!data.success) throw new Error(data.message || 'Gagal');
-    const featureOrder = ['generator','hdfoto','hdvideo','capcutPro','instagramLikes'];
-    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', instagramLikes:'Instagram Likes' };
+    const featureOrder = ['generator','hdfoto','hdvideo','capcutPro','instagramLikes','channelVote'];
+    const names = { generator:'Alight Motion Premium', hdfoto:'HD Foto', hdvideo:'HD Video', capcutPro:'CapCut Pro', instagramLikes:'Instagram Likes', channelVote:'Vote Saluran' };
     box.innerHTML = featureOrder.map(id => {
       const f = data.features[id] || {enabled:true,vipOnly:false};
       return '<div style="padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg-0);"><div style="display:flex;justify-content:space-between;gap:8px;align-items:center;"><div><b>' + escapeHtml(names[id] || id) + '</b><div style="font-size:9.5px;color:var(--text-2);">Atur akses fitur user</div></div><span class="badge ' + (f.enabled ? 'badge-ok' : 'badge-err') + '">' + (f.enabled ? 'AKTIF' : 'MATI') + (f.vipOnly ? ' • VIP' : '') + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px;"><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,false)">Semua User</button><button class="btn btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',true,true)">VIP Saja</button><button class="btn btn-ghost btn-xs" onclick="saveFeatureAccess(\\'' + id + '\\',false,' + (!!f.vipOnly) + ')">Nonaktifkan</button></div></div>';
@@ -4226,8 +4357,8 @@ function renderMyOrders() {
   document.getElementById('my-orders-am').innerText = Number(amCount).toLocaleString('id-ID');
   if (filtered.length === 0) { container.innerHTML = '<p style="font-size:11px; color:var(--text-2); text-align:center; padding:12px; font-style:italic;">' + (search ? 'Tidak cocok' : 'Belum ada') + '</p>'; return; }
   container.innerHTML = filtered.map(o => {
-        const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'hdvideo' ? 'HD Video' : o.type === 'capcut' ? 'CapCut Pro' : o.type === 'ngl' ? 'NGL Spam' : o.type === 'instagram-likes' ? 'Instagram Likes' : o.type === 'apk' ? 'APK Build' : 'Unknown';
-    const typeBadge = o.type === 'am' ? 'badge-accent' : (o.type === 'hd' || o.type === 'hdvideo') ? 'badge-ok' : o.type === 'instagram-likes' ? 'badge-info' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
+        const typeLabel = o.type === 'am' ? 'Alight Motion' : o.type === 'hd' ? 'HD Foto' : o.type === 'hdvideo' ? 'HD Video' : o.type === 'capcut' ? 'CapCut Pro' : o.type === 'ngl' ? 'NGL Spam' : o.type === 'instagram-likes' ? 'Instagram Likes' : o.type === 'channel-vote' ? 'Vote Saluran' : o.type === 'apk' ? 'APK Build' : 'Unknown';
+    const typeBadge = o.type === 'am' ? 'badge-accent' : (o.type === 'hd' || o.type === 'hdvideo') ? 'badge-ok' : (o.type === 'instagram-likes' || o.type === 'channel-vote') ? 'badge-info' : o.type === 'apk' ? 'badge-warn' : 'badge-muted';
     const timeStr = new Date(o.timestamp).toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
     return '<div class="hist-item">' +
       '<div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px;">' +
@@ -7272,6 +7403,62 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+    } else if (parsedUrl.pathname === '/api/channel-vote' && req.method === 'POST') {
+      let payload;
+      try { payload = JSON.parse(await readBody(req) || '{}'); }
+      catch (e) { return jsonResponse(res, 400, { success:false, message:'Format request tidak valid.' }); }
+      const requester = String(payload.username || '').toLowerCase();
+      const token = String(payload.token || '');
+      if (!requester || !(await validateSessionToken(requester, token)))
+        return jsonResponse(res, 401, { success:false, message:'Sesi tidak valid. Silakan login ulang.' });
+      if (currentServerStatus !== 'online') return jsonResponse(res, 503, { success:false, message:'Server offline!' });
+      const channelUrl = String(payload.url || '').trim();
+      const optionNumber = String(payload.number || '').trim();
+      const count = Number(payload.count === undefined ? 1 : payload.count);
+      if (!/^https?:\/\/\S+$/i.test(channelUrl))
+        return jsonResponse(res, 400, { success:false, message:'URL postingan polling saluran wajib diisi (link http/https).' });
+      if (!/^\d+$/.test(optionNumber) || Number(optionNumber) < 1)
+        return jsonResponse(res, 400, { success:false, message:'Nomor opsi vote wajib berupa angka (1, 2, ...).' });
+      if (!Number.isInteger(count) || count < 1 || count > CHANNEL_VOTE_MAX)
+        return jsonResponse(res, 400, { success:false, message:'Jumlah vote harus antara 1 sampai ' + CHANNEL_VOTE_MAX + ' per proses.' });
+      let quota;
+      try { quota = await consumeFeatureQuota(requester, 'channelVote'); }
+      catch (e) { return jsonResponse(res, e.statusCode || 500, { success:false, message:e.message }); }
+      try {
+        const result = await sendChannelVotes(channelUrl, optionNumber, count);
+        try {
+          const oid = generateOrderId('CV');
+          await saveOrderToDb(oid, {
+            orderId: oid, username: requester, type: 'channel-vote',
+            detail: 'Vote Saluran • ' + result.successCount + '/' + result.requested + ' vote • opsi #' + optionNumber + ' • ' + channelUrl,
+            result: result.failedCount === 0
+              ? result.successCount + ' vote berhasil terkirim ke opsi #' + optionNumber
+              : 'Sebagian terkirim: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal',
+            timestamp: Date.now(), quotaEntry: quota.quotaEntry
+          });
+        } catch (e) { console.error('[CHANNEL VOTE] Gagal menyimpan riwayat:', e.message); }
+        const u = await getUserFromDb(requester);
+        const used = u && u.activatedEmails ? u.activatedEmails.length : 0;
+        const total = u ? Number(u.baseQuota || BASE_QUOTA) + Number(u.bonusQuota || 0) : quota.totalQuota;
+        return jsonResponse(res, 200, {
+          success:true,
+          message: result.failedCount === 0
+            ? 'Vote Saluran berhasil: ' + result.successCount + 'x suara terkirim untuk opsi #' + optionNumber + '.'
+            : 'Vote Saluran terkirim sebagian: ' + result.successCount + ' sukses, ' + result.failedCount + ' gagal.',
+          data:{ requested: result.requested, successCount: result.successCount, failedCount: result.failedCount, option: optionNumber },
+          quotaInfo:{ usedQuota:used, totalQuota:total, remainingRequests:Math.max(0,(total-used)*10) }
+        });
+      } catch (apiErr) {
+        let refilled = false;
+        try { refilled = await refillQuotaIfNeeded(requester, quota.quotaEntry); } catch (e) {}
+        return jsonResponse(res, 502, {
+          success:false, refilled,
+          message: refilled
+            ? 'Vote Saluran gagal: ' + publicErr(apiErr) + '. Limit Request dikembalikan.'
+            : 'Vote Saluran gagal: ' + publicErr(apiErr)
+        });
+      }
+
     } else if (parsedUrl.pathname === '/api/hd/check-quota' && req.method === 'GET') {
       const username = parsedUrl.searchParams.get('username');
       if (!username) return jsonResponse(res, 400, { success: false, message: 'Username diperlukan' });
@@ -8233,6 +8420,7 @@ server.listen(PORT, () => {
   console.log('║  Alight Motion Premium                                       ║');
   console.log('║  HD Foto Generator (Sebelum/Sesudah)                         ║');
   console.log('║  CapCut Pro + kontrol akses VIP                              ║');
+  console.log('║  Vote Saluran (maks 10 vote / proses, limit request sama)    ║');
   console.log('║  VIP Shop & Transaksi                                        ║');
   console.log('║  Bayar QR Otomatis + Aktivasi VIP Otomatis                   ║');
   console.log('║  Chat Global & Orderan                                       ║');
